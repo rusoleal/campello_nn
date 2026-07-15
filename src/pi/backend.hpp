@@ -36,6 +36,15 @@ namespace systems::leal::campello_nn
 
         // Executes a compiled graph, binding tensor natives by name. Returns a
         // backend-owned fence native.
+        //
+        // Concurrent dispatch() calls against the *same* compiled graph are not
+        // supported by any backend -- CpuBackend and GpuBackend both write into
+        // per-node buffers allocated once at compileGraph() time and reused by
+        // every dispatch() (no per-call allocation), and MpsBackend recycles
+        // buffers into an unsynchronized per-graph pool on fence destruction.
+        // Serializing dispatch() calls against a given compiled graph is the
+        // caller's responsibility (already true today via campello_llm_app's
+        // InferenceQueue, which runs a single worker thread).
         virtual void *dispatch(
             void *compiledGraph,
             const std::unordered_map<std::string, void *> &inputs,

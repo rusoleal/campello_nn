@@ -205,11 +205,11 @@ set(CAMPELLO_NN_CORE_SOURCES
 # this just avoids compiling the now-unreachable file at all).
 # ---------------------------------------------------------------------------
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    list(APPEND CAMPELLO_NN_CORE_SOURCES src/cpu/simd_kernels_avx2.cpp)
+    list(APPEND CAMPELLO_NN_CORE_SOURCES src/cpu/simd_kernels_avx2.cpp src/cpu/ggml_fused_matmul_avx2.cpp)
     if(MSVC)
-        set_source_files_properties(src/cpu/simd_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(src/cpu/simd_kernels_avx2.cpp src/cpu/ggml_fused_matmul_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
-        set_source_files_properties(src/cpu/simd_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+        set_source_files_properties(src/cpu/simd_kernels_avx2.cpp src/cpu/ggml_fused_matmul_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     endif()
 endif()
 

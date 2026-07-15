@@ -6,6 +6,26 @@
 namespace systems::leal::campello_nn
 {
 
+#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
+#define CAMPELLO_NN_CPU_THREADING_ENABLED 1
+#endif
+
+#ifdef CAMPELLO_NN_CPU_THREADING_ENABLED
+    /// Real implementation, defined in thread_pool.cpp (kept out of the header
+    /// so <thread>/<latch>/<mutex> stay out of every TU that includes this file).
+    /// Forward-declared here (rather than only in the .cpp) so `ThreadPool` below
+    /// can `friend` it -- the hybrid spin-then-block dispatch path needs direct
+    /// access to `Impl`'s per-worker fast-slot fields, not just the public
+    /// threadCount()/submit() API.
+    void parallelForImpl(int64_t begin, int64_t end, int64_t grainSize,
+                          const std::function<void(int64_t, int64_t)> &body);
+
+    /// Real implementations, defined in thread_pool.cpp -- see runGraph()'s
+    /// doc comment below. Forward-declared here so ThreadPool can friend them.
+    void runGraphImpl(const std::function<void(int, int)> &nodeLoopBody);
+    void graphBarrier();
+#endif
+
     /**
      * @brief Fixed-size worker pool backing `parallelFor()` below.
      *
@@ -25,27 +45,27 @@ namespace systems::leal::campello_nn
         /// Number of worker threads (== std::thread::hardware_concurrency(), at least 1).
         unsigned threadCount() const;
 
-        /// Enqueues `task` to run on a worker thread.
+        /// Enqueues `task` to run on a worker thread. Used only as
+        /// parallelForImpl()'s fallback path when a fast slot is momentarily
+        /// claimed by another producer -- dead code in the single-producer
+        /// production workload (see CpuBackend::dispatch()'s caller,
+        /// InferenceQueue, which runs a single worker thread), exercised only by
+        /// the concurrent-producer stress test.
         void submit(std::function<void()> task);
 
     private:
+#ifdef CAMPELLO_NN_CPU_THREADING_ENABLED
+        friend void parallelForImpl(int64_t begin, int64_t end, int64_t grainSize,
+                                     const std::function<void(int64_t, int64_t)> &body);
+        friend void runGraphImpl(const std::function<void(int, int)> &nodeLoopBody);
+        friend void graphBarrier();
+#endif
         struct Impl;
         Impl *impl;
     };
 
     /// Process-wide pool instance, lazily constructed on first use.
     ThreadPool &sharedThreadPool();
-
-#if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__))
-#define CAMPELLO_NN_CPU_THREADING_ENABLED 1
-#endif
-
-#ifdef CAMPELLO_NN_CPU_THREADING_ENABLED
-    /// Real implementation, defined in thread_pool.cpp (kept out of the header
-    /// so <thread>/<latch>/<mutex> stay out of every TU that includes this file).
-    void parallelForImpl(int64_t begin, int64_t end, int64_t grainSize,
-                          const std::function<void(int64_t, int64_t)> &body);
-#endif
 
     /**
      * @brief Fork-join parallel-for over `[begin, end)`, chunked by `grainSize`.
@@ -79,5 +99,43 @@ namespace systems::leal::campello_nn
         body(begin, end);
 #endif
     }
+
+    /**
+     * @brief One dispatch event for a *whole* compute graph: every available
+     * thread (the calling thread playing `ith==0`, plus every pool worker
+     * playing `ith==1..nth-1`) calls `nodeLoopBody(ith, nth)` -- the same
+     * closure, once each -- for the duration of one `CpuBackend::dispatch()`
+     * call. This mirrors ggml/llama.cpp's actual threading model
+     * (`ggml_graph_compute_thread()`/`ggml_graph_compute_kickoff()`): one
+     * outer wake per whole graph, not one per individual parallelizable op,
+     * with every node's own compute function deciding how to split
+     * `[0,nth)` internally (see `ComputeParams` in ops.hpp) rather than
+     * calling back into `parallelFor()`.
+     *
+     * `nodeLoopBody` should cross `graphBarrier()` between successive nodes
+     * it processes, and its own last statement should be a trailing
+     * `graphBarrier()` crossing -- `runGraph()` returns only once every
+     * participant has crossed that trailing barrier, so no separate join is
+     * needed (mirrors `ggml_graph_compute()` doing nothing after calling
+     * `ggml_graph_compute_thread()` on the main thread).
+     *
+     * **Invariant:** `nodeLoopBody` (and anything it calls) must never call
+     * `parallelFor()` -- every worker thread is parked inside this team's
+     * node loop, not servicing `parallelFor()`'s fast-slot/queue handoff, so
+     * nesting would deadlock. Debug/asserted against via a thread-local guard
+     * in the .cpp.
+     */
+    inline void runGraph(const std::function<void(int, int)> &nodeLoopBody)
+    {
+#ifdef CAMPELLO_NN_CPU_THREADING_ENABLED
+        runGraphImpl(nodeLoopBody);
+#else
+        nodeLoopBody(0, 1);
+#endif
+    }
+
+#ifndef CAMPELLO_NN_CPU_THREADING_ENABLED
+    inline void graphBarrier() {}
+#endif
 
 } // namespace systems::leal::campello_nn

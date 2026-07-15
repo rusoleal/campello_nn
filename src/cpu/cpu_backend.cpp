@@ -9,6 +9,7 @@
 #include "cpu_value.hpp"
 #include "ops.hpp"
 #include "strides.hpp"
+#include "thread_pool.hpp"
 
 using namespace systems::leal::campello_nn;
 
@@ -40,6 +41,33 @@ namespace
         if (declaredType == DataType::Float16)
         {
             size_t count = srcBytes.size() / sizeof(uint16_t);
+            if (dst.bytes.size() != count * sizeof(float))
+                dst.bytes.resize(count * sizeof(float));
+            const uint16_t *h = (const uint16_t *)srcBytes.data();
+            float *f = (float *)dst.bytes.data();
+            for (size_t k = 0; k < count; k++)
+                f[k] = decodeFloat16(h[k]);
+            dst.dataType = DataType::Float32;
+        }
+        else
+        {
+            if (dst.bytes.size() != srcBytes.size())
+                dst.bytes.resize(srcBytes.size());
+            std::memcpy(dst.bytes.data(), srcBytes.data(), srcBytes.size());
+            dst.dataType = declaredType;
+        }
+    }
+
+    // Compile-time-only variant: moves srcBytes into dst instead of copying,
+    // since the caller (compileGraph(), decoding a Constant node once) uniquely
+    // owns node.constantBytes and never needs it again afterward — unlike
+    // decodeIntoValue()'s Input-path caller, whose source (a CpuTensor's buffer)
+    // must survive the call.
+    void decodeConstantIntoValue(std::vector<uint8_t> &srcBytes, DataType declaredType, CpuValue &dst)
+    {
+        if (declaredType == DataType::Float16)
+        {
+            size_t count = srcBytes.size() / sizeof(uint16_t);
             dst.bytes.resize(count * sizeof(float));
             const uint16_t *h = (const uint16_t *)srcBytes.data();
             float *f = (float *)dst.bytes.data();
@@ -49,7 +77,7 @@ namespace
         }
         else
         {
-            dst.bytes = srcBytes;
+            dst.bytes = std::move(srcBytes);
             dst.dataType = declaredType;
         }
     }
@@ -104,12 +132,44 @@ void CpuBackend::readTensor(void *native, void *data, size_t size)
 void *CpuBackend::compileGraph(GraphIR ir)
 {
     auto g = new CpuGraph();
-    // Moved, not copied -- dispatch() re-decodes node.constantBytes fresh every
-    // call (Float16/quantized -> Float32), so unlike the GPU backends the CPU
-    // backend can't drop these bytes after compile; the win here is just
-    // avoiding yet another full deep copy on top of the ones already made
-    // building `ir` (GraphBuilderData::ir -> GraphBuilder::build()'s local
-    // copy -> this parameter, now passed by value/moved end to end).
+    // Every Constant node (model weights) is decoded exactly once, here, into
+    // its persistent nodeValues[] slot -- dispatch() no longer touches
+    // node.constantBytes at all, so this can't be a per-token cost regardless
+    // of how many times this compiled graph is dispatched. constantBytes is
+    // cleared right after each is consumed, so the raw quantized/encoded bytes
+    // never exist twice in memory (matching GpuBackend/MpsBackend's
+    // compileGraph()), matching the same rationale as those backends' earlier
+    // memory fix.
+    //
+    // Every other (non-Input) node's output slot is also pre-sized/tagged here,
+    // not lazily on first dispatch() as evalXxx used to do via
+    // ensureFloatValue()/ensureInt8Value() -- once an op can run under multiple
+    // threads simultaneously (see thread_pool.hpp's graph-team dispatch), every
+    // participating thread calling those on the *same* values[selfIndex] would
+    // be a real data race (concurrent resize()). Node shapes/dtypes are static
+    // once compiled, so this is a one-time cost, not a per-dispatch one. Input
+    // slots are intentionally left unsized here -- they're populated by
+    // decodeIntoValue() at dispatch() time (thread-0-only, never contended),
+    // which already grows them to the right size on first use.
+    g->nodeValues.resize(ir.nodes.size());
+    for (size_t i = 0; i < ir.nodes.size(); i++)
+    {
+        Node &node = ir.nodes[i];
+        if (node.kind == OpKind::Constant)
+        {
+            decodeConstantIntoValue(node.constantBytes, node.dataType, g->nodeValues[i]);
+            g->nodeValues[i].shape = node.shape;
+            node.constantBytes.clear();
+            node.constantBytes.shrink_to_fit();
+        }
+        else if (node.kind != OpKind::Input)
+        {
+            if (node.dataType == DataType::Int8)
+                ensureInt8Value(g->nodeValues[i], node.shape);
+            else
+                ensureFloatValue(g->nodeValues[i], node.shape);
+        }
+    }
     g->ir = std::move(ir);
     return g;
 }
@@ -126,30 +186,50 @@ void *CpuBackend::dispatch(
 {
     auto g = (CpuGraph *)compiledGraph;
     size_t n = g->ir.nodes.size();
-    std::vector<CpuValue> values(n);
+    std::vector<CpuValue> &values = g->nodeValues;
 
-    for (size_t i = 0; i < n; i++)
+    // One dispatch event for the whole graph (matches ggml/llama.cpp's actual
+    // threading model -- see thread_pool.hpp's runGraph() doc comment):
+    // every available thread (the calling thread as ith==0, plus every pool
+    // worker) runs this same closure once, walking every node index in
+    // lock-step. Input/Constant handling stays ith==0-only (Input genuinely
+    // changes every dispatch and is cheap; Constant is already resident from
+    // compileGraph()), but every thread still crosses the barrier at every
+    // node index so indices never drift apart between threads -- mirrors
+    // ggml skipping no-op nodes identically on every thread.
+    auto nodeLoopBody = [&](int ith, int nth)
     {
-        const Node &node = g->ir.nodes[i];
-        if (node.kind == OpKind::Input)
+        for (size_t i = 0; i < n; i++)
         {
-            auto it = inputs.find(node.name);
-            if (it == inputs.end())
-                throw std::runtime_error("campello_nn: dispatch() missing input tensor '" + node.name + "'");
-            auto t = (CpuTensor *)it->second;
-            decodeIntoValue(t->bytes, node.dataType, values[i]);
-            values[i].shape = node.shape;
+            const Node &node = g->ir.nodes[i];
+            if (ith == 0)
+            {
+                if (node.kind == OpKind::Input)
+                {
+                    auto it = inputs.find(node.name);
+                    if (it == inputs.end())
+                        throw std::runtime_error("campello_nn: dispatch() missing input tensor '" + node.name + "'");
+                    auto t = (CpuTensor *)it->second;
+                    decodeIntoValue(t->bytes, node.dataType, values[i]);
+                    values[i].shape = node.shape;
+                }
+                else if (node.kind != OpKind::Constant)
+                {
+                    evalNode(node, i, values, ComputeParams{ith, nth});
+                }
+            }
+            else if (node.kind != OpKind::Input && node.kind != OpKind::Constant)
+            {
+                evalNode(node, i, values, ComputeParams{ith, nth});
+            }
+            if (i + 1 < n)
+                graphBarrier();
         }
-        else if (node.kind == OpKind::Constant)
-        {
-            decodeIntoValue(node.constantBytes, node.dataType, values[i]);
-            values[i].shape = node.shape;
-        }
-        else
-        {
-            evalNode(node, i, values);
-        }
-    }
+        graphBarrier();
+    };
+
+    runGraph(nodeLoopBody);
+    dumpAndResetNodeKindProfile();
 
     for (auto &[name, nodeIdx] : g->ir.outputs)
     {
