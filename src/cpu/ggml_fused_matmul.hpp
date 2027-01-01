@@ -192,6 +192,24 @@ namespace systems::leal::campello_nn
         return ggmlSimdDot<Arch>(buf, act, 256);
     }
 
+    // Unpacks 4 x 16 of Q6_K's 6-bit values: the low 4 bits are in `ql`, and the high
+    // 2 bits of all four in the same byte of `qh`.
+    //
+    // On its own, and with these masks, because MSVC 19.52 for ARM64 crashes (C1001)
+    // in Release builds on the same arithmetic written inside ggmlDotBlockQ6_K().
+    inline void unpackQ6_KHalf(const std::uint8_t *ql, const std::uint8_t *qh, std::int32_t *q1, std::int32_t *q2,
+                               std::int32_t *q3, std::int32_t *q4)
+    {
+        for (int i = 0; i < 16; ++i)
+        {
+            const std::int32_t low = ql[i], low2 = ql[i + 32], high = qh[i];
+            q1[i] = ((low & 0x0F) | ((high << 4) & 0x30)) - 32;
+            q2[i] = ((low2 & 0x0F) | ((high << 2) & 0x30)) - 32;
+            q3[i] = ((low >> 4) | (high & 0x30)) - 32;
+            q4[i] = ((low2 >> 4) | ((high >> 2) & 0x30)) - 32;
+        }
+    }
+
     // Q6_K: 256 elements/superblock. Bytes: ql[128]+qh[64]+scales[16] (int8)+d(f16,2).
     // Output layout matches ggml's actual reference dequantize_row_q6_K
     // (upstream ggml/src/ggml-quants.c): for a fixed `l`, the four decoded
@@ -236,14 +254,7 @@ namespace systems::leal::campello_nn
             {
                 int lBase = half * 16;
                 int is = half;
-                for (int i = 0; i < 16; ++i)
-                {
-                    int l = lBase + i;
-                    q1arr[i] = static_cast<std::int8_t>((ql[l + 0] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                    q2arr[i] = static_cast<std::int8_t>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                    q3arr[i] = static_cast<std::int8_t>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                    q4arr[i] = static_cast<std::int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                }
+                unpackQ6_KHalf(ql + lBase, qh + lBase, q1arr, q2arr, q3arr, q4arr);
                 FBatch s1(d * static_cast<float>(scales[is + 0]));
                 FBatch s2(d * static_cast<float>(scales[is + 2]));
                 FBatch s3(d * static_cast<float>(scales[is + 4]));

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Release builds for Windows on ARM: MSVC crashed on the decoding of Q6_K weights.
+- CI runs the tests on Windows; until now, it only built them.
+
 ## [0.6.0] - 2027-01-01
 
 ### Added
