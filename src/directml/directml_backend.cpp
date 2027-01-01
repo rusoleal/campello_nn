@@ -897,6 +897,87 @@ void *DirectMlBackend::compileGraph(GraphIR irIn)
             break;
         }
 
+        case OpKind::RmsNorm:
+        {
+            // x * (mean(x^2, last axis) + eps)^-0.5 * scale, composed from basic operators:
+            // MEAN_VARIANCE_NORMALIZATION1 (see LayerNorm) always subtracts the mean.
+            //
+            // Float16: everything up to the normalized value is computed in Float32. x^2
+            // overflows a half from |x| = 256, and so does eps^-0.5 for a row of zeros with a
+            // small eps. The normalized value itself is at most sqrt(lastDim), so it fits.
+            const DataType f32 = DataType::Float32;
+            const int64_t lastDim = outShape.back();
+            std::vector<int64_t> rowShape = outShape;
+            rowShape.back() = 1;
+            const UINT64 rowBytes = dmlAlignedByteSize(elementByteSize(f32) * (UINT64)numElements(rowShape));
+            const UINT64 f32Bytes = dmlAlignedByteSize(elementByteSize(f32) * (UINT64)numElements(outShape));
+
+            auto cast = [&](DmlBindingSource source, DataType from, DataType to, UINT64 byteSize)
+            {
+                TensorDescBuilder in, out;
+                in.setPacked(outShape, from);
+                out.setPacked(outShape, to);
+                DML_CAST_OPERATOR_DESC desc{};
+                desc.InputTensor = &in.tensor;
+                desc.OutputTensor = &out.tensor;
+                DML_OPERATOR_DESC opDesc{DML_OPERATOR_CAST, &desc};
+                return fix(pushOp(compileOp(impl, opDesc), {source}, byteSize), byteSize);
+            };
+            auto multiply = [&](DmlBindingSource a, DmlBindingSource b, const std::vector<int64_t> &bShape,
+                                DataType type, UINT64 byteSize)
+            {
+                TensorDescBuilder aDesc, bDesc, out;
+                aDesc.setPacked(outShape, type);
+                bDesc.setBroadcast(bShape, outShape, type);
+                out.setPacked(outShape, type);
+                DML_ELEMENT_WISE_MULTIPLY_OPERATOR_DESC desc{};
+                desc.ATensor = &aDesc.tensor;
+                desc.BTensor = &bDesc.tensor;
+                desc.OutputTensor = &out.tensor;
+                DML_OPERATOR_DESC opDesc{DML_OPERATOR_ELEMENT_WISE_MULTIPLY, &desc};
+                return pushOp(compileOp(impl, opDesc), {a, b}, byteSize);
+            };
+
+            DmlBindingSource x = dyn(node.inputs[0]);
+            if (dt != f32)
+                x = cast(x, dt, f32, f32Bytes);
+
+            TensorDescBuilder sumIn, sumOut;
+            sumIn.setPacked(outShape, f32);
+            sumOut.setPacked(rowShape, f32);
+            UINT axes[] = {(UINT)outShape.size() - 1};
+            DML_REDUCE_OPERATOR_DESC sumDesc{};
+            sumDesc.Function = DML_REDUCE_FUNCTION_SUM_SQUARE;
+            sumDesc.InputTensor = &sumIn.tensor;
+            sumDesc.OutputTensor = &sumOut.tensor;
+            sumDesc.AxisCount = 1;
+            sumDesc.Axes = axes;
+            DML_OPERATOR_DESC sumOpDesc{DML_OPERATOR_REDUCE, &sumDesc};
+            ComPtr<ID3D12Resource> sumBuf = pushOp(compileOp(impl, sumOpDesc), {x}, rowBytes);
+
+            // ScaleBias applies before the power: (sum / lastDim + eps)^-0.5.
+            TensorDescBuilder powIn, powOut;
+            powIn.setPacked(rowShape, f32);
+            powOut.setPacked(rowShape, f32);
+            DML_SCALE_BIAS meanPlusEps{1.0f / (float)lastDim, node.floatAttr0};
+            DML_ELEMENT_WISE_CONSTANT_POW_OPERATOR_DESC powDesc{};
+            powDesc.InputTensor = &powIn.tensor;
+            powDesc.OutputTensor = &powOut.tensor;
+            powDesc.ScaleBias = &meanPlusEps;
+            powDesc.Exponent = -0.5f;
+            DML_OPERATOR_DESC powOpDesc{DML_OPERATOR_ELEMENT_WISE_CONSTANT_POW, &powDesc};
+            ComPtr<ID3D12Resource> invRmsBuf = pushOp(compileOp(impl, powOpDesc), {fix(sumBuf, rowBytes)}, rowBytes);
+
+            DmlBindingSource normalized =
+                fix(multiply(x, fix(invRmsBuf, rowBytes), rowShape, f32, f32Bytes), f32Bytes);
+            if (dt != f32)
+                normalized = cast(normalized, f32, dt, compiled->nodeByteSize[i]);
+
+            compiled->nodeOutput[i] =
+                multiply(normalized, dyn(node.inputs[1]), {lastDim}, dt, compiled->nodeByteSize[i]);
+            break;
+        }
+
         case OpKind::BatchNorm:
         {
             int64_t C = outShape[1];
