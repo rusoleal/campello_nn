@@ -10,18 +10,13 @@
 #include <campello_nn/graph_info.hpp>
 #include "ops.hpp"
 #include "strides.hpp"
-#include "thread_pool.hpp"
 #include "simd_kernels.hpp"
+#include "strided_loop.hpp"
 #include "ggml_dequant.hpp"
 #include "ggml_fused_matmul.hpp"
 
 namespace
 {
-    // kElementwiseGrain/kRowGrain/kNCUnitGrain/kMatmulRowGrain moved to
-    // simd_kernels.hpp (shared with the Arch-templated kernel bodies there).
-    // kConvUnitGrain stays here — conv2d/pool2d aren't vectorized/dispatched.
-    constexpr int64_t kConvUnitGrain = 4;
-
     // Temporary per-op-kind profiling (investigation into whether campello's
     // ~50x tok/s gap vs Ollama is dominated by the two Stage-2-converted hot
     // ops' own kernel efficiency, or by the aggregate cost of the ~2900
@@ -66,80 +61,63 @@ using namespace systems::leal::campello_nn;
 
 namespace
 {
-    // Every CpuValue is genuinely Float32 in memory by the time a kernel runs —
-    // cpu_backend.cpp decodes Float16 Input/Constant bytes to Float32 up front and
-    // only re-encodes at the very end, so kernels never see Float16 bytes. This just
-    // rejects the dtypes that make no sense for elementwise/compute ops (Int32/
-    // Uint32/Int8), while accepting both of the dtypes that actually reach here.
-    void requireFloat32(const Node &node, const char *opName)
-    {
-        if (node.dataType != DataType::Float32 && node.dataType != DataType::Float16)
-            throw std::runtime_error(std::string("campello_nn: CPU backend only supports Float32/Float16 for ") + opName);
-    }
-
     // Each wrapper below dispatches to the Arch-templated kernel in
     // simd_kernels.hpp: AVX2+FMA3 if available at runtime (cached check, see
     // cpuSupportsAvx2Fma()), else the safe SSE2/NEON default_arch baseline —
     // mechanically the same code as before this round, just reached through a
     // template parameter instead of the fixed FloatBatch/kSimdWidth aliases.
-    void evalAdd(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalAdd(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "add");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalBroadcastBinaryOpImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, AddOp{});
+            evalBroadcastBinaryOpImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp, AddOp{});
         else
 #endif
-            evalBroadcastBinaryOpImpl<xsimd::default_arch>(node, values, out, AddOp{});
+            evalBroadcastBinaryOpImpl<xsimd::default_arch>(node, values, out, cp, AddOp{});
     }
 
-    void evalMul(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalMul(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "mul");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalBroadcastBinaryOpImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, MulOp{});
+            evalBroadcastBinaryOpImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp, MulOp{});
         else
 #endif
-            evalBroadcastBinaryOpImpl<xsimd::default_arch>(node, values, out, MulOp{});
+            evalBroadcastBinaryOpImpl<xsimd::default_arch>(node, values, out, cp, MulOp{});
     }
 
-    void evalGelu(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalGelu(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "gelu");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalGeluImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalGeluImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalGeluImpl<xsimd::default_arch>(node, values, out);
+            evalGeluImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
-    void evalRelu(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalRelu(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "relu");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalReluImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalReluImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalReluImpl<xsimd::default_arch>(node, values, out);
+            evalReluImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
-    void evalSigmoid(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalSigmoid(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "sigmoid");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalSigmoidImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalSigmoidImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalSigmoidImpl<xsimd::default_arch>(node, values, out);
+            evalSigmoidImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
-    void evalSoftmax(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalSoftmax(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "softmax");
         const CpuValue &x = values[node.inputs[0]];
         auto strides = rowMajorStrides(node.shape);
         int64_t rank = (int64_t)node.shape.size();
@@ -147,12 +125,7 @@ namespace
         int64_t axisStride = strides[node.axis];
         int64_t outerTotal = numElements(node.shape) / axisSize;
 
-        // Called only from evalNode's ith==0-only Stage-1 gate -- calling
-        // parallelFor() here would deadlock under the graph-team dispatch
-        // (every other thread is parked in the team's node loop, not
-        // servicing parallelFor()'s handoff), so this runs the full range
-        // inline directly instead of chunking across the pool.
-        [&](int64_t obegin, int64_t oend)
+        forMyShare(outerTotal, kCostlyGrain / axisSize, 1, cp, [&](int64_t obegin, int64_t oend)
         {
             for (int64_t o = obegin; o < oend; o++)
             {
@@ -180,62 +153,57 @@ namespace
                 for (int64_t k = 0; k < axisSize; k++)
                     out.f()[base + k * axisStride] /= sum;
             }
-        }(0, outerTotal);
+        });
     }
 
-    void evalLayerNorm(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalLayerNorm(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "layerNorm");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalLayerNormImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalLayerNormImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalLayerNormImpl<xsimd::default_arch>(node, values, out);
+            evalLayerNormImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
-    void evalRmsNorm(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalRmsNorm(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "rmsNorm");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalRmsNormImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalRmsNormImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalRmsNormImpl<xsimd::default_arch>(node, values, out);
+            evalRmsNormImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
-    void evalBatchNorm(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalBatchNorm(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "batchNorm");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalBatchNormImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalBatchNormImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalBatchNormImpl<xsimd::default_arch>(node, values, out);
+            evalBatchNormImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
-    void evalInstanceNorm(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalInstanceNorm(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "instanceNorm");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalInstanceNormImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalInstanceNormImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalInstanceNormImpl<xsimd::default_arch>(node, values, out);
+            evalInstanceNormImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
-    void evalMatMul(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalMatMul(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "matmul");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalMatMulImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalMatMulImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalMatMulImpl<xsimd::default_arch>(node, values, out);
+            evalMatMulImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
     // GQA batched matmul: `a` is [batchA, M, K]; `b` is [batchB, N, K] if
@@ -245,7 +213,6 @@ namespace
     // physically replicating K/V up to the full query head count for GQA models).
     void evalGqaMatMul(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "gqaMatMul");
         const CpuValue &a = values[node.inputs[0]];
         const CpuValue &b = values[node.inputs[1]];
         bool transposeB = node.axis != 0;
@@ -295,15 +262,14 @@ namespace
         }(jobBegin, jobEnd);
     }
 
-    void evalGemm(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalGemm(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "gemm");
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
         if (cpuSupportsAvx2Fma())
-            evalGemmImpl<xsimd::fma3<xsimd::avx2>>(node, values, out);
+            evalGemmImpl<xsimd::fma3<xsimd::avx2>>(node, values, out, cp);
         else
 #endif
-            evalGemmImpl<xsimd::default_arch>(node, values, out);
+            evalGemmImpl<xsimd::default_arch>(node, values, out, cp);
     }
 
     // Legacy path: fully dequantizes the weight tensor into a transposed F32
@@ -373,7 +339,6 @@ namespace
 
     void evalGgmlQuantizedMatmul(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "ggmlQuantizedMatmul");
         if (ggmlFusedMatmulSupports(node.axis))
         {
 #ifdef CAMPELLO_NN_CPU_AVX2_DISPATCH_ENABLED
@@ -397,73 +362,51 @@ namespace
             evalGgmlQuantizedMatmulLegacy(node, values, out);
     }
 
-    void evalReshape(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalReshape(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
+        // `out` got its size when the graph was compiled, but not its type: it can be Int32.
         const CpuValue &src = values[node.inputs[0]];
-        if (out.bytes.size() != src.bytes.size())
-            out.bytes.resize(src.bytes.size());
-        std::memcpy(out.bytes.data(), src.bytes.data(), src.bytes.size());
-        out.dataType = src.dataType;
-        out.shape = node.shape;
+        if (cp.ith == 0)
+            out.dataType = src.dataType;
+        forMyShare((int64_t)src.bytes.size(), kCheapGrain * (int64_t)sizeof(float), 64, cp, [&](int64_t begin, int64_t end)
+        {
+            std::memcpy(out.bytes.data() + begin, src.bytes.data() + begin, (size_t)(end - begin));
+        });
     }
 
-    void evalTranspose(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    // Copies an input that is read with other strides than the output's, from `in` on.
+    void copyStrided(const float *in, const std::vector<std::array<int64_t, 1>> &strides, const Node &node,
+                     CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "transpose");
-        const CpuValue &x = values[node.inputs[0]];
-        auto inStrides = rowMajorStrides(x.shape);
-        const auto &perm = node.intAttr0;
-        size_t rank = perm.size();
-
-        // For output axis i, the input stride it reads from -- avoids the
-        // old per-ELEMENT unravelIndex()/ravelIndex() calls (each allocating
-        // its own std::vector; with a second std::vector<int64_t> allocated
-        // directly in this function's old loop body too, every element paid
-        // for two heap allocations). Computed once per call instead.
-        std::vector<int64_t> axisStride(rank);
-        for (size_t i = 0; i < rank; i++)
-            axisStride[i] = inStrides[static_cast<size_t>(perm[i])];
-
-        // If a suffix of axes is left in place by the permutation (e.g.
-        // perm={1,0,2}, common in attention head reshaping --
-        // transpose(reshape(x, {1,heads,headDim}), {1,0,2}) in
-        // campello_llm's llama_architecture.cpp), that suffix is contiguous
-        // in both the input and the output for any fixed combination of the
-        // remaining (permuted) axes, so it can be copied with one memcpy per
-        // outer index instead of per-element scalar indexing -- same
-        // reasoning as evalConcat's block-copy optimization.
-        size_t trailingUnchanged = 0;
-        while (trailingUnchanged < rank &&
-               perm[rank - 1 - trailingUnchanged] == static_cast<int64_t>(rank - 1 - trailingUnchanged))
-            trailingUnchanged++;
-
-        size_t outerRank = rank - trailingUnchanged;
-        int64_t blockSize = 1;
-        for (size_t d = outerRank; d < rank; d++)
-            blockSize *= node.shape[d];
-        int64_t outerTotal = numElements(node.shape) / (blockSize == 0 ? 1 : blockSize);
-
-        for (int64_t outerFlat = 0; outerFlat < outerTotal; outerFlat++)
+        const StridedLoop<1, xsimd::default_arch> loop(node.shape, strides);
+        const int64_t step = loop.step()[0];
+        forMyShare(numElements(node.shape), kCheapGrain / 4, 1, cp, [&](int64_t begin, int64_t end)
         {
-            int64_t rem = outerFlat;
-            int64_t inFlat = 0;
-            for (int64_t d = static_cast<int64_t>(outerRank) - 1; d >= 0; d--)
+            loop.forRange(begin, end, [&](int64_t at, const std::array<int64_t, 1> &from, int64_t length)
             {
-                int64_t coord = rem % node.shape[static_cast<size_t>(d)];
-                rem /= node.shape[static_cast<size_t>(d)];
-                inFlat += coord * axisStride[static_cast<size_t>(d)];
-            }
-            if (blockSize == 1)
-                out.f()[outerFlat] = x.f()[inFlat];
-            else
-                std::memcpy(out.f() + outerFlat * blockSize, x.f() + inFlat,
-                            static_cast<size_t>(blockSize) * sizeof(float));
-        }
+                const float *source = in + from[0];
+                float *target = out.f() + at;
+                if (step == 1)
+                    std::memcpy(target, source, static_cast<size_t>(length) * sizeof(float));
+                else
+                    for (int64_t i = 0; i < length; i++)
+                        target[i] = source[i * step];
+            });
+        });
+    }
+
+    void evalTranspose(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
+    {
+        const CpuValue &x = values[node.inputs[0]];
+        const std::vector<int64_t> inStrides = rowMajorStrides(x.shape);
+        std::vector<std::array<int64_t, 1>> strides;
+        for (auto axis : node.intAttr0)
+            strides.push_back({inStrides[static_cast<size_t>(axis)]});
+        copyStrided(x.f(), strides, node, out, cp);
     }
 
     void evalConcat(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
     {
-        requireFloat32(node, "concat");
         // Row-major layout guarantees that for any fixed index in the dims
         // before `axis` ("outer"), the sub-tensor spanning `axis` and every
         // dim after it is contiguous in memory -- true for both the output
@@ -500,21 +443,18 @@ namespace
         }
     }
 
-    void evalSlice(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalSlice(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "slice");
         const CpuValue &x = values[node.inputs[0]];
-        auto inStrides = rowMajorStrides(x.shape);
-        const auto &starts = node.intAttr0;
-        int64_t total = numElements(node.shape);
-
-        for (int64_t flat = 0; flat < total; flat++)
+        const std::vector<int64_t> inStrides = rowMajorStrides(x.shape);
+        std::vector<std::array<int64_t, 1>> strides;
+        int64_t first = 0;
+        for (size_t d = 0; d < inStrides.size(); d++)
         {
-            auto idx = unravelIndex(flat, node.shape);
-            for (size_t d = 0; d < idx.size(); d++)
-                idx[d] += starts[d];
-            out.f()[flat] = x.f()[ravelIndex(idx, inStrides)];
+            strides.push_back({inStrides[d]});
+            first += node.intAttr0[d] * inStrides[d];
         }
+        copyStrided(x.f() + first, strides, node, out, cp);
     }
 
     void evalGather(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
@@ -554,7 +494,7 @@ namespace
     {
         const CpuValue &x = values[node.inputs[0]];
         // By kernel time, any float-family input (originally Float32 or Float16) is
-        // genuinely Float32 in memory — see requireFloat32's comment. Anything else
+        // genuinely Float32 in memory — see requireSupportedType(). Anything else
         // (Int32/Uint32/Int8) means the graph fed a non-float tensor into quantizeLinear.
         if (x.dataType != DataType::Float32)
             throw std::runtime_error("campello_nn: quantizeLinear() requires a float input");
@@ -585,9 +525,8 @@ namespace
             out.f()[i] = scale * ((float)xi[i] - zeroPoint);
     }
 
-    void evalConv2d(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalConv2d(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "conv2d");
         const CpuValue &x = values[node.inputs[0]];
         const CpuValue &w = values[node.inputs[1]];
         const Conv2dDescriptor &p = node.convParams;
@@ -598,8 +537,7 @@ namespace
         int64_t inPerGroup = C / p.groups;
         int64_t outPerGroup = O / p.groups;
 
-        // Stage 1: ith==0-only gate, run inline (see evalSoftmax's comment).
-        [&](int64_t begin, int64_t end)
+        forMyShare(N * O, kMultiplyAddGrain / std::max<int64_t>(1, outH * outW * Cg * KH * KW), 1, cp, [&](int64_t begin, int64_t end)
         {
             for (int64_t no = begin; no < end; no++)
             {
@@ -635,20 +573,18 @@ namespace
                     }
                 }
             }
-        }(0, N * O);
+        });
     }
 
-    void evalPool2d(const Node &node, std::vector<CpuValue> &values, CpuValue &out, bool isMax)
+    void evalPool2d(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp, bool isMax)
     {
-        requireFloat32(node, isMax ? "maxPool2d" : "avgPool2d");
         const CpuValue &x = values[node.inputs[0]];
         const Pool2dDescriptor &p = node.poolParams;
 
         int64_t N = x.shape[0], C = x.shape[1], H = x.shape[2], W = x.shape[3];
         int64_t outH = node.shape[2], outW = node.shape[3];
 
-        // Stage 1: ith==0-only gate, run inline (see evalSoftmax's comment).
-        [&](int64_t begin, int64_t end)
+        forMyShare(N * C, kCheapGrain / std::max<int64_t>(1, outH * outW * p.kernelHeight * p.kernelWidth), 1, cp, [&](int64_t begin, int64_t end)
         {
             for (int64_t nc = begin; nc < end; nc++)
             {
@@ -677,7 +613,7 @@ namespace
                     }
                 }
             }
-        }(0, N * C);
+        });
     }
 
     // Maps a destination coordinate back to a source coordinate, per MPSGraphResizeOps'
@@ -694,17 +630,15 @@ namespace
         return std::clamp(src, 0.f, (float)(inSize - 1));
     }
 
-    void evalResize(const Node &node, std::vector<CpuValue> &values, CpuValue &out)
+    void evalResize(const Node &node, std::vector<CpuValue> &values, CpuValue &out, ComputeParams cp)
     {
-        requireFloat32(node, "resize");
         const CpuValue &x = values[node.inputs[0]];
         const ResizeDescriptor &p = node.resizeParams;
 
         int64_t N = x.shape[0], C = x.shape[1], H = x.shape[2], W = x.shape[3];
         int64_t outH = node.shape[2], outW = node.shape[3];
 
-        // Stage 1: ith==0-only gate, run inline (see evalSoftmax's comment).
-        [&](int64_t begin, int64_t end)
+        forMyShare(N * C, kCostlyGrain / std::max<int64_t>(1, outH * outW), 1, cp, [&](int64_t begin, int64_t end)
         {
             for (int64_t nc = begin; nc < end; nc++)
             {
@@ -748,7 +682,30 @@ namespace
                     }
                 }
             }
-        }(0, N * C);
+        });
+    }
+}
+
+// Every CpuValue is genuinely Float32 in memory by the time a kernel runs —
+// cpu_backend.cpp decodes Float16 Input/Constant bytes to Float32 up front and
+// only re-encodes at the very end, so kernels never see Float16 bytes. This just
+// rejects the dtypes that make no sense for elementwise/compute ops (Int32/
+// Uint32/Int8), while accepting both of the dtypes that actually reach here.
+void systems::leal::campello_nn::requireSupportedType(const Node &node)
+{
+    switch (node.kind)
+    {
+    case OpKind::Input:
+    case OpKind::Constant:
+    case OpKind::Reshape:
+    case OpKind::Gather:
+    case OpKind::QuantizeLinear:
+    case OpKind::DequantizeLinear:
+        return; // any type, or checked on their own
+    default:
+        if (node.dataType != DataType::Float32 && node.dataType != DataType::Float16)
+            throw std::runtime_error(std::string("campello_nn: CPU backend only supports Float32/Float16 for ") +
+                                     toString(node.kind));
     }
 }
 
@@ -764,53 +721,48 @@ void systems::leal::campello_nn::evalNode(const Node &node, size_t selfIndex, st
     CpuValue &out = values[selfIndex];
     NodeKindTimer profTimer(node.kind, nodeProfile::enabled && cp.ith == 0);
 
-    // Stage 2: these two ops (the real model's hot path -- GQA attention
-    // matmul and the fused Q4_K/Q6_K weight matmul) split their own work
-    // across every graph-team participant, so they're called from every
-    // thread, unconditionally, before the ith==0 gate below applies to
-    // everything else.
-    if (node.kind == OpKind::GqaMatMul)
+    // These only copy or convert, and thread 0 does it on its own. All the others split
+    // their work among the threads.
+    switch (node.kind)
     {
-        evalGqaMatMul(node, values, out, cp);
-        return;
+    case OpKind::Concat:
+    case OpKind::Gather:
+    case OpKind::QuantizeLinear:
+    case OpKind::DequantizeLinear:
+        if (cp.ith != 0)
+            return;
+        break;
+    default:
+        break;
     }
-    if (node.kind == OpKind::GgmlQuantizedMatmul)
-    {
-        evalGgmlQuantizedMatmul(node, values, out, cp);
-        return;
-    }
-
-    // Every op below is not yet converted to real ith/nth multi-threading, so
-    // it runs entirely on thread 0 (functionally identical output to before
-    // this change) -- Stage 3 will move more cases above this gate.
-    if (cp.ith != 0)
-        return;
 
     switch (node.kind)
     {
-    case OpKind::Add: evalAdd(node, values, out); break;
-    case OpKind::Mul: evalMul(node, values, out); break;
-    case OpKind::Gelu: evalGelu(node, values, out); break;
-    case OpKind::Relu: evalRelu(node, values, out); break;
-    case OpKind::Sigmoid: evalSigmoid(node, values, out); break;
-    case OpKind::Softmax: evalSoftmax(node, values, out); break;
-    case OpKind::LayerNorm: evalLayerNorm(node, values, out); break;
-    case OpKind::RmsNorm: evalRmsNorm(node, values, out); break;
-    case OpKind::BatchNorm: evalBatchNorm(node, values, out); break;
-    case OpKind::InstanceNorm: evalInstanceNorm(node, values, out); break;
-    case OpKind::MatMul: evalMatMul(node, values, out); break;
-    case OpKind::Gemm: evalGemm(node, values, out); break;
-    case OpKind::Reshape: evalReshape(node, values, out); break;
-    case OpKind::Transpose: evalTranspose(node, values, out); break;
+    case OpKind::Add: evalAdd(node, values, out, cp); break;
+    case OpKind::Mul: evalMul(node, values, out, cp); break;
+    case OpKind::Gelu: evalGelu(node, values, out, cp); break;
+    case OpKind::Relu: evalRelu(node, values, out, cp); break;
+    case OpKind::Sigmoid: evalSigmoid(node, values, out, cp); break;
+    case OpKind::Softmax: evalSoftmax(node, values, out, cp); break;
+    case OpKind::LayerNorm: evalLayerNorm(node, values, out, cp); break;
+    case OpKind::RmsNorm: evalRmsNorm(node, values, out, cp); break;
+    case OpKind::BatchNorm: evalBatchNorm(node, values, out, cp); break;
+    case OpKind::InstanceNorm: evalInstanceNorm(node, values, out, cp); break;
+    case OpKind::MatMul: evalMatMul(node, values, out, cp); break;
+    case OpKind::Gemm: evalGemm(node, values, out, cp); break;
+    case OpKind::GqaMatMul: evalGqaMatMul(node, values, out, cp); break;
+    case OpKind::GgmlQuantizedMatmul: evalGgmlQuantizedMatmul(node, values, out, cp); break;
+    case OpKind::Reshape: evalReshape(node, values, out, cp); break;
+    case OpKind::Transpose: evalTranspose(node, values, out, cp); break;
     case OpKind::Concat: evalConcat(node, values, out); break;
-    case OpKind::Slice: evalSlice(node, values, out); break;
+    case OpKind::Slice: evalSlice(node, values, out, cp); break;
     case OpKind::Gather: evalGather(node, values, out); break;
     case OpKind::QuantizeLinear: evalQuantizeLinear(node, values, out); break;
     case OpKind::DequantizeLinear: evalDequantizeLinear(node, values, out); break;
-    case OpKind::Conv2d: evalConv2d(node, values, out); break;
-    case OpKind::MaxPool2d: evalPool2d(node, values, out, true); break;
-    case OpKind::AvgPool2d: evalPool2d(node, values, out, false); break;
-    case OpKind::Resize: evalResize(node, values, out); break;
+    case OpKind::Conv2d: evalConv2d(node, values, out, cp); break;
+    case OpKind::MaxPool2d: evalPool2d(node, values, out, cp, true); break;
+    case OpKind::AvgPool2d: evalPool2d(node, values, out, cp, false); break;
+    case OpKind::Resize: evalResize(node, values, out, cp); break;
     case OpKind::Input:
     case OpKind::Constant:
         throw std::runtime_error("campello_nn: Input/Constant nodes must be pre-populated before evalNode()");

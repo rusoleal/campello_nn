@@ -15,7 +15,7 @@ namespace systems::leal::campello_nn
     // number of participating threads for this dispatch() call (the calling
     // thread plus every pool worker). Ops that split their own work across
     // threads use these directly (contiguous per-thread slice of their own
-    // parallelization axis); ops not yet converted just check `ith == 0`.
+    // parallelization axis); the others just check `ith == 0`.
     struct ComputeParams
     {
         int ith;
@@ -34,6 +34,22 @@ namespace systems::leal::campello_nn
         end = std::min<int64_t>(begin + chunk, total);
     }
 
+    // Calls `body(begin, end)` with this thread's share of [0, total), if it has one.
+    // `grain` is how many are worth a thread: below two of them, thread 0 does it all.
+    // Shares start at multiples of `unit`.
+    template <class Body>
+    void forMyShare(int64_t total, int64_t grain, int64_t unit, ComputeParams cp, Body &&body)
+    {
+        const int64_t shares = std::clamp<int64_t>(total / std::max<int64_t>(grain, 1), 1, cp.nth);
+        if (cp.ith >= shares)
+            return;
+        const int64_t units = (total + unit - 1) / unit;
+        const int64_t begin = units * cp.ith / shares * unit;
+        const int64_t end = std::min(units * (cp.ith + 1) / shares * unit, total);
+        if (begin < end)
+            body(begin, end);
+    }
+
     /**
      * @brief Evaluates one IR node on the CPU, reading already-computed `values[node.inputs[*]]`
      * and writing the result into `values[selfIndex]`.
@@ -42,12 +58,14 @@ namespace systems::leal::campello_nn
      * (binding the dispatch-time tensor / baked constant bytes) before this runs.
      *
      * Called once per graph-team participant (see `ComputeParams`) for every
-     * non-Input/Constant node, every `dispatch()` call -- not gated to
-     * `ith==0` here, since some ops (see ops.cpp's `evalNode()` switch) need
-     * every thread to reach their own internal `ith`/`nth` split logic; ops
-     * not yet converted to real multi-threading gate themselves internally.
+     * non-Input/Constant node, every `dispatch()` call: most ops split their work
+     * among the threads (see `forMyShare()`).
      */
     void evalNode(const Node &node, size_t selfIndex, std::vector<CpuValue> &values, ComputeParams cp);
+
+    /// Throws if the CPU has no kernel for the node's data type. Called before the threads
+    /// start: an exception in one of them would end the program.
+    void requireSupportedType(const Node &node);
 
     // Temporary profiling hook (CAMPELLO_NN_PROFILE_NODEKIND=1): prints a
     // per-OpKind time breakdown for the node evaluations since the last call

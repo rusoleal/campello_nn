@@ -10,27 +10,27 @@ namespace systems::leal::campello_nn
 {
 
     template void evalBroadcastBinaryOpImpl<xsimd::fma3<xsimd::avx2>, AddOp>(
-        const Node &, std::vector<CpuValue> &, CpuValue &, AddOp);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams, AddOp);
     template void evalBroadcastBinaryOpImpl<xsimd::fma3<xsimd::avx2>, MulOp>(
-        const Node &, std::vector<CpuValue> &, CpuValue &, MulOp);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams, MulOp);
     template void evalGeluImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
     template void evalReluImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
     template void evalSigmoidImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
     template void evalLayerNormImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
     template void evalRmsNormImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
     template void evalBatchNormImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
     template void evalInstanceNormImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
     template void evalMatMulImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
     template void evalGemmImpl<xsimd::fma3<xsimd::avx2>>(
-        const Node &, std::vector<CpuValue> &, CpuValue &);
+        const Node &, std::vector<CpuValue> &, CpuValue &, ComputeParams);
 
 } // namespace systems::leal::campello_nn
 
