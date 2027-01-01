@@ -535,7 +535,6 @@ namespace systems::leal::campello_nn
             checkTotalElements(outFeatures, inFeatures, nBlocks * kBlockBytes, rawByteSize);
 
             std::vector<float> out(static_cast<size_t>(totalElements));
-            size_t outIdx = 0;
             for (size_t b = 0; b < nBlocks; ++b)
             {
                 const std::uint8_t *ql = raw;
@@ -549,6 +548,17 @@ namespace systems::leal::campello_nn
                 raw += 2;
                 float d = decodeFloat16Scale(dBits);
 
+                // Output position for a given (n,l) is l+0/32/64/96, NOT a
+                // sequentially-incrementing index -- matches ggml's actual
+                // reference dequantize_row_q6_K (upstream
+                // ggml/src/ggml-quants.c). An earlier version of this
+                // function used sequential positions instead, which produced
+                // a pure permutation of the correct dequantized values
+                // (confirmed by direct comparison against ggml's reference),
+                // silently pairing every weight against the wrong activation
+                // element. See ggml_fused_matmul.hpp's ggmlDotBlockQ6_K,
+                // fixed alongside this for the same reason.
+                size_t blockBase = b * kBlockElements;
                 for (size_t n = 0; n < kBlockElements; n += 128)
                 {
                     for (int l = 0; l < 32; ++l)
@@ -558,22 +568,24 @@ namespace systems::leal::campello_nn
                         std::int8_t q2 = static_cast<std::int8_t>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
                         std::int8_t q3 = static_cast<std::int8_t>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
                         std::int8_t q4 = static_cast<std::int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                        int64_t o1 = static_cast<int64_t>(outIdx / inFeatures);
-                        int64_t i1 = static_cast<int64_t>(outIdx % inFeatures);
-                        out[transposedIndex(o1, i1, outFeatures)] = d * static_cast<float>(scales[is + 0]) * static_cast<float>(q1);
-                        ++outIdx;
-                        o1 = static_cast<int64_t>(outIdx / inFeatures);
-                        i1 = static_cast<int64_t>(outIdx % inFeatures);
-                        out[transposedIndex(o1, i1, outFeatures)] = d * static_cast<float>(scales[is + 2]) * static_cast<float>(q2);
-                        ++outIdx;
-                        o1 = static_cast<int64_t>(outIdx / inFeatures);
-                        i1 = static_cast<int64_t>(outIdx % inFeatures);
-                        out[transposedIndex(o1, i1, outFeatures)] = d * static_cast<float>(scales[is + 4]) * static_cast<float>(q3);
-                        ++outIdx;
-                        o1 = static_cast<int64_t>(outIdx / inFeatures);
-                        i1 = static_cast<int64_t>(outIdx % inFeatures);
-                        out[transposedIndex(o1, i1, outFeatures)] = d * static_cast<float>(scales[is + 6]) * static_cast<float>(q4);
-                        ++outIdx;
+
+                        size_t idx1 = blockBase + n + static_cast<size_t>(l) + 0;
+                        size_t idx2 = blockBase + n + static_cast<size_t>(l) + 32;
+                        size_t idx3 = blockBase + n + static_cast<size_t>(l) + 64;
+                        size_t idx4 = blockBase + n + static_cast<size_t>(l) + 96;
+
+                        out[transposedIndex(static_cast<int64_t>(idx1 / static_cast<size_t>(inFeatures)),
+                                             static_cast<int64_t>(idx1 % static_cast<size_t>(inFeatures)), outFeatures)] =
+                            d * static_cast<float>(scales[is + 0]) * static_cast<float>(q1);
+                        out[transposedIndex(static_cast<int64_t>(idx2 / static_cast<size_t>(inFeatures)),
+                                             static_cast<int64_t>(idx2 % static_cast<size_t>(inFeatures)), outFeatures)] =
+                            d * static_cast<float>(scales[is + 2]) * static_cast<float>(q2);
+                        out[transposedIndex(static_cast<int64_t>(idx3 / static_cast<size_t>(inFeatures)),
+                                             static_cast<int64_t>(idx3 % static_cast<size_t>(inFeatures)), outFeatures)] =
+                            d * static_cast<float>(scales[is + 4]) * static_cast<float>(q3);
+                        out[transposedIndex(static_cast<int64_t>(idx4 / static_cast<size_t>(inFeatures)),
+                                             static_cast<int64_t>(idx4 % static_cast<size_t>(inFeatures)), outFeatures)] =
+                            d * static_cast<float>(scales[is + 6]) * static_cast<float>(q4);
                     }
                     ql += 64;
                     qh += 32;

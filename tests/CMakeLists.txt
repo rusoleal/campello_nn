@@ -43,7 +43,10 @@ add_executable(campello_nn_universal_tests
     universal/test_cpu_ops.cpp
     universal/test_cpu_float16_ops.cpp
     universal/test_cpu_quantization_ops.cpp
+    universal/test_cpu_dispatch_reuse.cpp
     universal/test_cpu_threading.cpp
+    universal/test_cpu_thread_pool_hybrid.cpp
+    universal/test_cpu_graph_team.cpp
     universal/test_cpu_simd.cpp
     universal/test_graph_builder_validation.cpp
     universal/test_transformer_block.cpp
@@ -53,6 +56,7 @@ add_executable(campello_nn_universal_tests
 )
 target_include_directories(campello_nn_universal_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/inc
+    ${CMAKE_SOURCE_DIR}/src
 )
 target_compile_definitions(campello_nn_universal_tests PRIVATE
     CAMPELLO_NN_TEST_FIXTURES_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures"
@@ -184,7 +188,7 @@ if(BUILD_MODEL_TESTS)
     FetchContent_Declare(
         campello_image
         GIT_REPOSITORY https://github.com/rusoleal/campello_image.git
-        GIT_TAG v0.5.0
+        GIT_TAG v0.14.0
     )
     FetchContent_MakeAvailable(campello_image)
 

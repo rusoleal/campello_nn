@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "../universal/ggml_reference.hpp"
 #include "../universal/test_helpers.hpp"
 
 TEST(MpsQuantizationOps, QuantizeLinear)
@@ -211,26 +212,10 @@ TEST(MpsQuantizationOps, GgmlQuantizedMatmul_Q4_K)
 
     std::vector<uint8_t> weightBytes = makeQ4KWeight(kOutFeatures, kInFeatures, weightGguf);
 
-    // CPU reference result as ground truth.
-    auto cpuContext = makeCpuContext();
-    cnn::GraphBuilder cpuBuilder(cpuContext);
-    auto cpuActivation = cpuBuilder.input("activation", {cnn::DataType::Float32, {1, kInFeatures}});
-    auto cpuWeight = cpuBuilder.constant({cnn::DataType::Int8, {static_cast<int64_t>(weightBytes.size())}, false, false},
-                                         weightBytes.data(), weightBytes.size());
-    auto cpuGraph = cpuBuilder.build({{"out", cpuBuilder.ggmlQuantizedMatmul(cpuActivation, cpuWeight, 12,
-                                                                                {kInFeatures, kOutFeatures})}});
-
     std::vector<float> activationV(static_cast<size_t>(kInFeatures));
     for (size_t i = 0; i < activationV.size(); ++i)
         activationV[i] = static_cast<float>(static_cast<int>(i % 5) - 2);
-
-    auto cpuIn = cpuContext->createTensor({cnn::DataType::Float32, {1, kInFeatures}, false, true});
-    auto cpuOut = cpuContext->createTensor({cnn::DataType::Float32, {1, kOutFeatures}, true, false});
-    cpuIn->write(activationV.data(), activationV.size() * sizeof(float));
-    auto cpuFence = cpuContext->dispatch(*cpuGraph, {{"activation", cpuIn}}, {{"out", cpuOut}});
-    cpuFence->wait();
-    std::vector<float> expected(kOutFeatures);
-    cpuOut->read(expected.data(), expected.size() * sizeof(float));
+    std::vector<float> expected = refExactGgmlMatmul(12, weightBytes, kInFeatures, kOutFeatures, activationV, 1);
 
     // MPS segmented path.
     auto gpuContext = makeGpuContext();
@@ -304,6 +289,8 @@ namespace
         cpuFence->wait();
         std::vector<float> expected(static_cast<size_t>(outFeatures));
         cpuOut->read(expected.data(), expected.size() * sizeof(float));
+        if (auto exact = refExactGgmlMatmul(ggmlType, weightBytes, inFeatures, outFeatures, activationV, 1); !exact.empty())
+            expected = exact;
 
         auto gpuContext = makeGpuContext();
         cnn::GraphBuilder gpuBuilder(gpuContext);
@@ -492,7 +479,7 @@ TEST(MpsQuantizationOps, GgmlQuantizedMatmul_Q8_K)
 // tests above exercise that merged-segment path -- each builds a graph with
 // only one ggmlQuantizedMatmul call. This one builds three, sharing the same
 // activation input but different weights/outputs (mirroring q/k/v), and checks
-// each output independently against the CPU reference -- if encoding multiple
+// each output independently against the exact reference -- if encoding multiple
 // dispatches into one shared encoder ever clobbered a buffer binding or
 // mis-ordered a dependency, exactly one of these would come back wrong.
 TEST(MpsQuantizationOps, GgmlQuantizedMatmul_ThreeAdjacentNodesShareOneSegment)
@@ -550,7 +537,9 @@ TEST(MpsQuantizationOps, GgmlQuantizedMatmul_ThreeAdjacentNodesShareOneSegment)
     };
 
     std::vector<float> expectedQ, expectedK, expectedV;
-    runThree(makeCpuContext(), expectedQ, expectedK, expectedV);
+    expectedQ = refExactGgmlMatmul(12, weightQ, kInFeatures, kOutFeaturesQ, activationV, 1);
+    expectedK = refExactGgmlMatmul(12, weightK, kInFeatures, kOutFeaturesK, activationV, 1);
+    expectedV = refExactGgmlMatmul(12, weightV, kInFeatures, kOutFeaturesV, activationV, 1);
 
     std::vector<float> resultQ, resultK, resultV;
     runThree(makeGpuContext(), resultQ, resultK, resultV);

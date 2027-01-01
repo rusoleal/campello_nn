@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22.1)
 
-project(campello_nn VERSION 0.5.0)
+project(campello_nn VERSION 0.6.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -139,7 +139,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     FetchContent_Declare(
         campello_gpu
         GIT_REPOSITORY https://github.com/rusoleal/campello_gpu.git
-        GIT_TAG v0.18.0
+        GIT_TAG v1.2.0
     )
     FetchContent_MakeAvailable(campello_gpu)
     set(BUILD_TESTS ${_campello_nn_saved_build_tests2} CACHE BOOL "" FORCE)
@@ -205,11 +205,11 @@ set(CAMPELLO_NN_CORE_SOURCES
 # this just avoids compiling the now-unreachable file at all).
 # ---------------------------------------------------------------------------
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-    list(APPEND CAMPELLO_NN_CORE_SOURCES src/cpu/simd_kernels_avx2.cpp)
+    list(APPEND CAMPELLO_NN_CORE_SOURCES src/cpu/simd_kernels_avx2.cpp src/cpu/ggml_fused_matmul_avx2.cpp)
     if(MSVC)
-        set_source_files_properties(src/cpu/simd_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(src/cpu/simd_kernels_avx2.cpp src/cpu/ggml_fused_matmul_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
-        set_source_files_properties(src/cpu/simd_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+        set_source_files_properties(src/cpu/simd_kernels_avx2.cpp src/cpu/ggml_fused_matmul_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     endif()
 endif()
 

@@ -321,8 +321,13 @@ static inline float dequant_q6_k(device const uchar *bytes, uint flatIdx)
 
     uint ni = offset / 128u;
     uint withinN = offset % 128u;
-    uint l = withinN / 4u;
-    uint which = withinN % 4u;
+    // ggml's actual reference (dequantize_row_q6_K) writes the four decoded
+    // values for a given l to output positions l+0/32/64/96, not interleaved
+    // as l*4+which -- see campello_cpu_threading_investigation's Q6_K
+    // ordering bug fix (ggml_fused_matmul.hpp::ggmlDotBlockQ6_K) for the
+    // full writeup. which selects one of the four 32-wide spread slots.
+    uint which = withinN / 32u;
+    uint l = withinN % 32u;
 
     device const uchar *ql = qlBase + ni * 64u;
     device const uchar *qh = qhBase + ni * 32u;

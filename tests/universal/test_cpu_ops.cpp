@@ -108,6 +108,37 @@ TEST(CpuOps, MulBroadcastColumnVector)
         EXPECT_FLOAT_EQ(result[i], expected[i]);
 }
 
+TEST(CpuOps, MulBroadcastScalarAgainstRank3)
+{
+    // Matches campello_llm's llama_architecture.cpp attention-scaling pattern:
+    // mul(scores, attnScale) where attnScale is a rank-1, single-element
+    // constant broadcast against a full rank-3 attention-scores tensor.
+    auto context = makeCpuContext();
+    cnn::GraphBuilder builder(context);
+    auto a = builder.input("a", {cnn::DataType::Float32, {2, 3, 4}});
+    auto b = builder.input("b", {cnn::DataType::Float32, {1}});
+    auto graph = builder.build({{"out", builder.mul(a, b)}});
+
+    auto ta = context->createTensor({cnn::DataType::Float32, {2, 3, 4}, false, true});
+    auto tb = context->createTensor({cnn::DataType::Float32, {1}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {2, 3, 4}, true, false});
+
+    std::vector<float> av(24);
+    for (int i = 0; i < 24; i++)
+        av[i] = static_cast<float>(i + 1);
+    float bv[1] = {0.5f};
+    ta->write(av.data(), av.size() * sizeof(float));
+    tb->write(bv, sizeof(bv));
+
+    auto fence = context->dispatch(*graph, {{"a", ta}, {"b", tb}}, {{"out", tout}});
+    fence->wait();
+
+    float result[24];
+    tout->read(result, sizeof(result));
+    for (int i = 0; i < 24; i++)
+        EXPECT_FLOAT_EQ(result[i], av[static_cast<size_t>(i)] * 0.5f) << "index " << i;
+}
+
 TEST(CpuOps, Gelu)
 {
     auto context = makeCpuContext();
@@ -532,6 +563,65 @@ TEST(CpuOps, GqaMatMulMatchesRepeatKvHeadsThenMatMul)
         EXPECT_FLOAT_EQ(refResult[i], fusedResult[i]) << "mismatch at index " << i;
 }
 
+TEST(CpuOps, GqaMatMulLargeJobSpaceExercisesRealThreadSplit)
+{
+    // Stage 2 of the graph-team redesign gives gqaMatMul a real ith/nth
+    // contiguous split over the (h,m) job space (see ops.cpp's
+    // evalGqaMatMul). The tests above use batchA in the single digits with
+    // M==1 -- on any machine with more than a few hardware threads,
+    // computeChunkRange() gives most participants a zero-sized (or size-1)
+    // slice there, which wouldn't catch a chunk-boundary bug. batchA=36 with
+    // M=5 gives a 180-job space (deliberately not a multiple of any plausible
+    // thread count), guaranteeing real multi-way splitting across however
+    // many cores this test runs on. Same equivalence check as
+    // GqaMatMulMatchesRepeatKvHeadsThenMatMul above, just at real scale.
+    // groupSize must evenly divide batchA/batchB (gqaMatMul's own
+    // requirement, see its doc comment) -- 36/4=9 exactly.
+    auto context = makeCpuContext();
+    constexpr int64_t batchA = 36, batchB = 4, groupSize = batchA / batchB, M = 5, K = 6, N = 8;
+
+    cnn::GraphBuilder builder(context);
+    auto q = builder.input("q", {cnn::DataType::Float32, {batchA, M, K}});
+    auto kCompact = builder.input("kCompact", {cnn::DataType::Float32, {batchB, N, K}});
+
+    std::vector<cnn::Operand> repeated;
+    for (int64_t kv = 0; kv < batchB; kv++)
+    {
+        cnn::Operand head = builder.slice(kCompact, {kv, 0, 0}, {1, N, K});
+        for (int64_t g = 0; g < groupSize; g++)
+            repeated.push_back(head);
+    }
+    cnn::Operand kFull = builder.concat(repeated, 0); // [batchA, N, K]
+    cnn::Operand kFullT = builder.transpose(kFull, {0, 2, 1}); // [batchA, K, N]
+    cnn::Operand referenceOut = builder.matmul(q, kFullT);
+
+    cnn::Operand fusedOut = builder.gqaMatMul(q, kCompact, true);
+
+    auto graph = builder.build({{"reference", referenceOut}, {"fused", fusedOut}});
+
+    auto tq = context->createTensor({cnn::DataType::Float32, {batchA, M, K}, false, true});
+    auto tk = context->createTensor({cnn::DataType::Float32, {batchB, N, K}, false, true});
+    auto tref = context->createTensor({cnn::DataType::Float32, {batchA, M, N}, true, false});
+    auto tfused = context->createTensor({cnn::DataType::Float32, {batchA, M, N}, true, false});
+
+    std::vector<float> qv(static_cast<size_t>(batchA * M * K)), kv(static_cast<size_t>(batchB * N * K));
+    for (size_t i = 0; i < qv.size(); i++)
+        qv[i] = static_cast<float>(static_cast<int>(i % 13) - 6);
+    for (size_t i = 0; i < kv.size(); i++)
+        kv[i] = static_cast<float>(static_cast<int>(i % 17) - 8);
+    tq->write(qv.data(), qv.size() * sizeof(float));
+    tk->write(kv.data(), kv.size() * sizeof(float));
+
+    auto fence = context->dispatch(*graph, {{"q", tq}, {"kCompact", tk}}, {{"reference", tref}, {"fused", tfused}});
+    fence->wait();
+
+    std::vector<float> refResult(static_cast<size_t>(batchA * M * N)), fusedResult(static_cast<size_t>(batchA * M * N));
+    tref->read(refResult.data(), refResult.size() * sizeof(float));
+    tfused->read(fusedResult.data(), fusedResult.size() * sizeof(float));
+    for (size_t i = 0; i < refResult.size(); i++)
+        EXPECT_FLOAT_EQ(refResult[i], fusedResult[i]) << "mismatch at index " << i;
+}
+
 TEST(CpuOps, Gemm)
 {
     auto context = makeCpuContext();
@@ -609,6 +699,70 @@ TEST(CpuOps, Transpose)
         EXPECT_FLOAT_EQ(result[i], expected[i]);
 }
 
+TEST(CpuOps, TransposeRank3TrailingAxisUnchanged)
+{
+    // perm={1,0,2}: swaps the first two axes, leaves the last axis in
+    // place -- exactly the pattern campello_llm's llama_architecture.cpp uses
+    // for q/k/v/ctx reshaping (transpose(reshape(x, {1,heads,headDim}),
+    // {1,0,2})). A block-copy-based implementation (mirroring evalConcat's
+    // optimization) should treat this as one memcpy per outer index; this
+    // test must keep passing whether or not that fast path exists.
+    auto context = makeCpuContext();
+    cnn::GraphBuilder builder(context);
+    auto x = builder.input("x", {cnn::DataType::Float32, {2, 3, 2}});
+    auto graph = builder.build({{"out", builder.transpose(x, {1, 0, 2})}});
+
+    auto tx = context->createTensor({cnn::DataType::Float32, {2, 3, 2}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {3, 2, 2}, true, false});
+
+    // x[0] = rows (0,1),(2,3),(4,5); x[1] = rows (6,7),(8,9),(10,11)
+    float xv[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    tx->write(xv, sizeof(xv));
+
+    auto fence = context->dispatch(*graph, {{"x", tx}}, {{"out", tout}});
+    fence->wait();
+
+    float result[12];
+    tout->read(result, sizeof(result));
+    // out[j][i][k] = x[i][j][k]: out[0]=(x[0][0],x[1][0])=(0,1,6,7),
+    // out[1]=(x[0][1],x[1][1])=(2,3,8,9), out[2]=(x[0][2],x[1][2])=(4,5,10,11)
+    float expected[12] = {0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11};
+    for (int i = 0; i < 12; i++)
+        EXPECT_FLOAT_EQ(result[i], expected[i]) << "index " << i;
+}
+
+TEST(CpuOps, TransposeRank3FullPermutation)
+{
+    // perm={2,0,1}: every axis moves, no trailing-unchanged-axis shortcut
+    // applies -- exercises the general (non-block-copy) path.
+    auto context = makeCpuContext();
+    cnn::GraphBuilder builder(context);
+    auto x = builder.input("x", {cnn::DataType::Float32, {2, 3, 4}});
+    auto graph = builder.build({{"out", builder.transpose(x, {2, 0, 1})}});
+
+    auto tx = context->createTensor({cnn::DataType::Float32, {2, 3, 4}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {4, 2, 3}, true, false});
+
+    std::vector<float> xv(24);
+    for (int i = 0; i < 24; i++)
+        xv[i] = static_cast<float>(i);
+    tx->write(xv.data(), xv.size() * sizeof(float));
+
+    auto fence = context->dispatch(*graph, {{"x", tx}}, {{"out", tout}});
+    fence->wait();
+
+    float result[24];
+    tout->read(result, sizeof(result));
+    // out[k][i][j] = x[i][j][k], x flat index = i*12 + j*4 + k
+    float expected[24];
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 3; j++)
+            for (int k = 0; k < 4; k++)
+                expected[k * 6 + i * 3 + j] = static_cast<float>(i * 12 + j * 4 + k);
+    for (int i = 0; i < 24; i++)
+        EXPECT_FLOAT_EQ(result[i], expected[i]) << "index " << i;
+}
+
 TEST(CpuOps, Concat)
 {
     auto context = makeCpuContext();
@@ -634,6 +788,107 @@ TEST(CpuOps, Concat)
     float expected[5] = {1, 2, 3, 4, 5};
     for (int i = 0; i < 5; i++)
         EXPECT_FLOAT_EQ(result[i], expected[i]);
+}
+
+TEST(CpuOps, ConcatAxis0MultipleInputs)
+{
+    // axis==0 (the outermost dim): outerSize==1 for every input, so this
+    // exercises the degenerate "one big memcpy per input" case of a
+    // block-copy-based concat implementation.
+    auto context = makeCpuContext();
+    cnn::GraphBuilder builder(context);
+    auto a = builder.input("a", {cnn::DataType::Float32, {2, 3}});
+    auto b = builder.input("b", {cnn::DataType::Float32, {1, 3}});
+    auto c = builder.input("c", {cnn::DataType::Float32, {3, 3}});
+    auto graph = builder.build({{"out", builder.concat({a, b, c}, 0)}});
+
+    auto ta = context->createTensor({cnn::DataType::Float32, {2, 3}, false, true});
+    auto tb = context->createTensor({cnn::DataType::Float32, {1, 3}, false, true});
+    auto tc = context->createTensor({cnn::DataType::Float32, {3, 3}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {6, 3}, true, false});
+
+    float av[6] = {1, 2, 3, 4, 5, 6};
+    float bv[3] = {7, 8, 9};
+    float cv[9] = {10, 11, 12, 13, 14, 15, 16, 17, 18};
+    ta->write(av, sizeof(av));
+    tb->write(bv, sizeof(bv));
+    tc->write(cv, sizeof(cv));
+
+    auto fence = context->dispatch(*graph, {{"a", ta}, {"b", tb}, {"c", tc}}, {{"out", tout}});
+    fence->wait();
+
+    float result[18];
+    tout->read(result, sizeof(result));
+    float expected[18] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18};
+    for (int i = 0; i < 18; i++)
+        EXPECT_FLOAT_EQ(result[i], expected[i]) << "index " << i;
+}
+
+TEST(CpuOps, ConcatMiddleAxisMultipleOuterBlocks)
+{
+    // axis==1 on a rank-3 tensor with outerSize=2 (dim0) and innerSize=2
+    // (dim2) -- mirrors the KV-cache append pattern
+    // (concat({kCacheIn, kNew}, 1) in campello_llm's llama_architecture.cpp)
+    // where a block-copy implementation must correctly stride between outer
+    // iterations in both the input and the (larger) output, not just handle
+    // the single-outer-block case.
+    auto context = makeCpuContext();
+    cnn::GraphBuilder builder(context);
+    auto a = builder.input("a", {cnn::DataType::Float32, {2, 3, 2}});
+    auto b = builder.input("b", {cnn::DataType::Float32, {2, 1, 2}});
+    auto graph = builder.build({{"out", builder.concat({a, b}, 1)}});
+
+    auto ta = context->createTensor({cnn::DataType::Float32, {2, 3, 2}, false, true});
+    auto tb = context->createTensor({cnn::DataType::Float32, {2, 1, 2}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {2, 4, 2}, true, false});
+
+    // a[0] = rows (0,1),(2,3),(4,5); a[1] = rows (6,7),(8,9),(10,11)
+    float av[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    // b[0] = row (100,101); b[1] = row (200,201)
+    float bv[4] = {100, 101, 200, 201};
+    ta->write(av, sizeof(av));
+    tb->write(bv, sizeof(bv));
+
+    auto fence = context->dispatch(*graph, {{"a", ta}, {"b", tb}}, {{"out", tout}});
+    fence->wait();
+
+    float result[16];
+    tout->read(result, sizeof(result));
+    float expected[16] = {
+        0, 1, 2, 3, 4, 5, 100, 101,       // outer block 0: a[0]'s 3 rows, then b[0]'s row
+        6, 7, 8, 9, 10, 11, 200, 201,     // outer block 1: a[1]'s 3 rows, then b[1]'s row
+    };
+    for (int i = 0; i < 16; i++)
+        EXPECT_FLOAT_EQ(result[i], expected[i]) << "index " << i;
+}
+
+TEST(CpuOps, ConcatLastAxis)
+{
+    // axis==rank-1 (innerSize==1): mirrors rotaryEmbedding()'s internal
+    // concat({negatedSecondHalf, firstHalf}, lastAxis) usage.
+    auto context = makeCpuContext();
+    cnn::GraphBuilder builder(context);
+    auto a = builder.input("a", {cnn::DataType::Float32, {2, 2}});
+    auto b = builder.input("b", {cnn::DataType::Float32, {2, 3}});
+    auto graph = builder.build({{"out", builder.concat({a, b}, 1)}});
+
+    auto ta = context->createTensor({cnn::DataType::Float32, {2, 2}, false, true});
+    auto tb = context->createTensor({cnn::DataType::Float32, {2, 3}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {2, 5}, true, false});
+
+    float av[4] = {1, 2, 10, 20};
+    float bv[6] = {3, 4, 5, 30, 40, 50};
+    ta->write(av, sizeof(av));
+    tb->write(bv, sizeof(bv));
+
+    auto fence = context->dispatch(*graph, {{"a", ta}, {"b", tb}}, {{"out", tout}});
+    fence->wait();
+
+    float result[10];
+    tout->read(result, sizeof(result));
+    float expected[10] = {1, 2, 3, 4, 5, 10, 20, 30, 40, 50};
+    for (int i = 0; i < 10; i++)
+        EXPECT_FLOAT_EQ(result[i], expected[i]) << "index " << i;
 }
 
 TEST(CpuOps, Slice)

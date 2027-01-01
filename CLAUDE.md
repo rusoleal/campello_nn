@@ -20,7 +20,7 @@ Platform-specific CMake files live in `cmake/` and are selected based on target:
 `cmake/android.cmake`, `cmake/wasm.cmake`. All of them build the cross-platform core sources
 (`CAMPELLO_NN_CORE_SOURCES`, set in the top-level `CMakeLists.txt`).
 `cmake/macos.cmake`/`cmake/ios.cmake` additionally compile `src/metal/mps_backend.mm`
-(Objective-C++, `enable_language(OBJCXX)`, `-fobjc-arc`) and link the Metal/MPSGraph
+(Objective-C++ compiled as CXX, `-fobjc-arc`; don't enable OBJCXX, see `cmake/macos.cmake`) and link the Metal/MPSGraph
 frameworks (see `TODO.md` Phase 3a). `cmake/windows.cmake` additionally compiles
 `src/directml/directml_backend.cpp` (plain C++, no language extension needed — DirectML's
 COM API is consumable via `<wrl/client.h>` ComPtr) and fetches the `Microsoft.AI.DirectML`

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <fstream>
+#include <vector>
 #include <gtest/gtest.h>
 #include <campello_nn/onnx_importer.hpp>
 #include "../universal/test_helpers.hpp"
@@ -201,6 +202,52 @@ TEST(GpuGenericOps, GqaMatMulTransposed)
     float expected[8] = {5, 11, 11, 25, 61, 83, 83, 113};
     for (int i = 0; i < 8; i++)
         EXPECT_FLOAT_EQ(result[i], expected[i]);
+}
+
+// gqa_matmul.metal's cooperative reduction stride-loops each simdgroup lane
+// over k (see its doc comment) -- the two tests above only use k=2, so every
+// lane's loop runs at most once and can't catch a bug in the multi-iteration
+// case. k=100 here is deliberately not a multiple of any real hardware
+// threadExecutionWidth (8/16/32/64), so some lanes get one fewer loop
+// iteration than others -- exactly the uneven-remainder case a reduction bug
+// would hide in. n=37 (also not a round number) exercises one threadgroup per
+// output column at a size close to real attention shapes without the cost of
+// a full headDim=128/context-length dispatch.
+TEST(GpuGenericOps, GqaMatMulLargeIrregularKMatchesCpu)
+{
+    constexpr int64_t batchA = 6, batchB = 2, m = 1, k = 100, n = 37;
+    std::vector<float> av(static_cast<size_t>(batchA * m * k));
+    for (size_t i = 0; i < av.size(); ++i)
+        av[i] = std::sin(static_cast<float>(i) * 0.37f) * 3.0f;
+    std::vector<float> bv(static_cast<size_t>(batchB * n * k));
+    for (size_t i = 0; i < bv.size(); ++i)
+        bv[i] = std::cos(static_cast<float>(i) * 0.19f) * 2.0f;
+
+    auto run = [&](std::shared_ptr<cnn::Context> context) {
+        cnn::GraphBuilder builder(context);
+        auto a = builder.input("a", {cnn::DataType::Float32, {batchA, m, k}});
+        auto b = builder.input("b", {cnn::DataType::Float32, {batchB, n, k}});
+        auto graph = builder.build({{"out", builder.gqaMatMul(a, b, true)}});
+
+        auto ta = context->createTensor({cnn::DataType::Float32, {batchA, m, k}, false, true});
+        auto tb = context->createTensor({cnn::DataType::Float32, {batchB, n, k}, false, true});
+        auto tout = context->createTensor({cnn::DataType::Float32, {batchA, m, n}, true, false});
+        ta->write(av.data(), av.size() * sizeof(float));
+        tb->write(bv.data(), bv.size() * sizeof(float));
+
+        auto fence = context->dispatch(*graph, {{"a", ta}, {"b", tb}}, {{"out", tout}});
+        fence->wait();
+
+        std::vector<float> result(static_cast<size_t>(batchA * m * n));
+        tout->read(result.data(), result.size() * sizeof(float));
+        return result;
+    };
+
+    std::vector<float> expected = run(makeCpuContext());
+    std::vector<float> actual = run(makeGpuGenericContext());
+    ASSERT_EQ(expected.size(), actual.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_NEAR(actual[i], expected[i], std::abs(expected[i]) * 1e-4f + 1e-4f) << "mismatch at i=" << i;
 }
 
 TEST(GpuGenericOps, MulExactShape)
@@ -887,6 +934,78 @@ TEST(GpuGenericOps, BatchNorm)
     }
 }
 
+// Constants share one buffer, each at its own offset. The fused Conv2d + bias +
+// Relu dispatch binds the bias itself, and read the start of that buffer (here
+// `first`) instead.
+TEST(GpuGenericOps, FusedConvBiasReluReadsItsOwnBias)
+{
+    auto context = makeGpuGenericContext();
+    cnn::GraphBuilder builder(context);
+    auto x = builder.input("x", {cnn::DataType::Float32, {1, 1, 2, 2}});
+    float firstV[2] = {100, 200};
+    auto first = builder.constant({cnn::DataType::Float32, {1, 2, 1, 1}}, firstV, sizeof(firstV));
+    float wv[2] = {1, 2};
+    auto w = builder.constant({cnn::DataType::Float32, {2, 1, 1, 1}}, wv, sizeof(wv));
+    float biasV[2] = {-2, 3};
+    auto bias = builder.reshape(builder.constant({cnn::DataType::Float32, {2}}, biasV, sizeof(biasV)), {1, 2, 1, 1});
+    auto y = builder.relu(builder.add(builder.conv2d(x, w, cnn::Conv2dDescriptor{}), bias));
+    auto graph = builder.build({{"out", builder.add(y, first)}});
+
+    auto tx = context->createTensor({cnn::DataType::Float32, {1, 1, 2, 2}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {1, 2, 2, 2}, true, false});
+    float xv[4] = {1, 2, 3, 4};
+    tx->write(xv, sizeof(xv));
+    context->dispatch(*graph, {{"x", tx}}, {{"out", tout}})->wait();
+
+    float result[8];
+    tout->read(result, sizeof(result));
+    float expected[8] = {100, 100, 101, 102, 205, 207, 209, 211};
+    for (int i = 0; i < 8; i++)
+        EXPECT_FLOAT_EQ(result[i], expected[i]) << i;
+}
+
+// Folding BatchNorm into the convolution reads the constants' bytes, which are
+// dropped once uploaded: both orders of creating them must work.
+TEST(GpuGenericOps, FusedConvBatchNormRelu)
+{
+    for (bool normFirst : {false, true})
+    {
+        auto context = makeGpuGenericContext();
+        cnn::GraphBuilder builder(context);
+        auto x = builder.input("x", {cnn::DataType::Float32, {1, 1, 2, 2}});
+        float wv[2] = {1, 2}, meanV[2] = {2, 4}, varV[2] = {4, 16}, scaleV[2] = {2, 4}, biasV[2] = {0.5f, 1};
+        auto weights = [&] { return builder.constant({cnn::DataType::Float32, {2, 1, 1, 1}}, wv, sizeof(wv)); };
+        auto perChannel = [&](const float *v) { return builder.constant({cnn::DataType::Float32, {2}}, v, 2 * sizeof(float)); };
+
+        cnn::Operand y;
+        if (normFirst)
+        {
+            auto mean = perChannel(meanV), var = perChannel(varV), scale = perChannel(scaleV), bias = perChannel(biasV);
+            y = builder.batchNorm(builder.conv2d(x, weights(), cnn::Conv2dDescriptor{}), mean, var, scale, bias, 0.f);
+        }
+        else
+        {
+            auto conv = builder.conv2d(x, weights(), cnn::Conv2dDescriptor{});
+            auto mean = perChannel(meanV), var = perChannel(varV), scale = perChannel(scaleV), bias = perChannel(biasV);
+            y = builder.batchNorm(conv, mean, var, scale, bias, 0.f);
+        }
+        auto graph = builder.build({{"out", builder.relu(y)}});
+
+        auto tx = context->createTensor({cnn::DataType::Float32, {1, 1, 2, 2}, false, true});
+        auto tout = context->createTensor({cnn::DataType::Float32, {1, 2, 2, 2}, true, false});
+        float xv[4] = {1, 2, 3, 4};
+        tx->write(xv, sizeof(xv));
+        context->dispatch(*graph, {{"x", tx}}, {{"out", tout}})->wait();
+
+        float result[8];
+        tout->read(result, sizeof(result));
+        // (x * w - mean) / sqrt(var) * scale + bias, then relu.
+        float expected[8] = {0, 0.5f, 1.5f, 2.5f, 0, 1, 3, 5};
+        for (int i = 0; i < 8; i++)
+            EXPECT_NEAR(result[i], expected[i], 1e-5f) << "normFirst=" << normFirst << " i=" << i;
+    }
+}
+
 TEST(GpuGenericOps, InstanceNorm)
 {
     auto context = makeGpuGenericContext();
@@ -1118,4 +1237,121 @@ TEST(GpuGenericOnnx, ImportConvAddRelu)
     float expected[9] = {107, 109, 111, 115, 117, 119, 123, 125, 127};
     for (int i = 0; i < 9; i++)
         EXPECT_FLOAT_EQ(out[i], expected[i]);
+}
+
+// GpuBackend::dispatch() splits real-model-sized graphs into multiple command
+// buffers, each submitted and waited on independently (see its
+// kNodesPerCommandBufferChunk doc comment) -- a fix for GPU-watchdog timeouts
+// on very long single command buffers. Every other test in this file builds
+// graphs far smaller than the chunk threshold, so none of them actually
+// exercise the split itself. This one chains enough nodes to cross several
+// chunk boundaries and checks the result is still exactly correct end to end
+// -- i.e. that splitting doesn't drop, reorder, or desynchronize any node's
+// output relative to a later chunk that depends on it.
+TEST(GpuGenericOps, ManyChainedNodesCrossesCommandBufferChunkBoundary)
+{
+    auto context = makeGpuGenericContext();
+    cnn::GraphBuilder builder(context);
+    auto x = builder.input("x", {cnn::DataType::Float32, {1}});
+
+    constexpr int kChainLength = 700; // several times the 300-node chunk size
+    float one = 1.0f;
+    cnn::Operand cur = x;
+    for (int i = 0; i < kChainLength; ++i)
+    {
+        auto constOne = builder.constant({cnn::DataType::Float32, {1}, false, false}, &one, sizeof(one));
+        cur = builder.add(cur, constOne);
+    }
+    auto graph = builder.build({{"out", cur}});
+
+    auto tx = context->createTensor({cnn::DataType::Float32, {1}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {1}, true, false});
+    float xv = 0.0f;
+    tx->write(&xv, sizeof(xv));
+
+    auto fence = context->dispatch(*graph, {{"x", tx}}, {{"out", tout}});
+    fence->wait();
+
+    float result = 0.0f;
+    tout->read(&result, sizeof(result));
+    EXPECT_FLOAT_EQ(result, static_cast<float>(kChainLength));
+}
+
+// GraphBuilder::constant()'s sharedKey lets Constant nodes reuse a single GPU
+// buffer across every graph compiled against the same Context (see that
+// method's doc comment) -- this is what lets a batched-prefill graph share
+// llama's weights with an already-resident decode graph instead of doubling
+// GPU weight memory. These tests prove reuse actually happens (not just that
+// the numeric output stays correct, which wouldn't catch "always allocates
+// fresh") by checking Context::debugGpuBufferCount() deltas: a shared
+// Constant should cost the second graph zero extra buffers, while an
+// unshared one still costs exactly one (its own consolidated-constant chunk).
+TEST(GpuGenericOps, SharedKeyReusesBufferAcrossGraphs)
+{
+    auto context = makeGpuGenericContext();
+    float wv[4] = {1.f, 2.f, 3.f, 4.f};
+
+    cnn::GraphBuilder builderA(context);
+    auto xa = builderA.input("x", {cnn::DataType::Float32, {4}});
+    auto wa = builderA.constant({cnn::DataType::Float32, {4}, false, false}, wv, sizeof(wv), "shared_w");
+    auto graphA = builderA.build({{"out", builderA.add(xa, wa)}});
+    uint32_t countAfterA = context->debugGpuBufferCount();
+
+    // Graph B reuses the same sharedKey with byte-identical size/dtype -- should
+    // bind straight to A's already-uploaded buffer instead of uploading a second
+    // copy, so building it should only cost its own Add node's output+params
+    // buffers (2), not a 3rd buffer for the constant.
+    cnn::GraphBuilder builderB(context);
+    auto xb = builderB.input("x", {cnn::DataType::Float32, {4}});
+    auto wb = builderB.constant({cnn::DataType::Float32, {4}, false, false}, wv, sizeof(wv), "shared_w");
+    auto graphB = builderB.build({{"out", builderB.add(xb, wb)}});
+    uint32_t countAfterB = context->debugGpuBufferCount();
+    EXPECT_EQ(countAfterB - countAfterA, 2u) << "sharedKey reuse should add only the new graph's own "
+                                                 "output+params buffers, not another constant buffer";
+
+    // Graph C uses a *different* key for an identical constant -- this should
+    // NOT be treated as shared, proving the metric above is actually sensitive
+    // to sharing (not just coincidentally matching).
+    cnn::GraphBuilder builderC(context);
+    auto xc = builderC.input("x", {cnn::DataType::Float32, {4}});
+    auto wc = builderC.constant({cnn::DataType::Float32, {4}, false, false}, wv, sizeof(wv), "not_shared_w");
+    auto graphC = builderC.build({{"out", builderC.add(xc, wc)}});
+    uint32_t countAfterC = context->debugGpuBufferCount();
+    EXPECT_EQ(countAfterC - countAfterB, 3u) << "a distinct key should allocate its own constant buffer "
+                                                 "plus its Add node's output+params buffers";
+
+    // Correctness: every graph should still dispatch to the right numeric result.
+    auto tx = context->createTensor({cnn::DataType::Float32, {4}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {4}, true, false});
+    float xv[4] = {10.f, 20.f, 30.f, 40.f};
+    tx->write(xv, sizeof(xv));
+
+    for (auto *graph : {graphA.get(), graphB.get(), graphC.get()})
+    {
+        auto fence = context->dispatch(*graph, {{"x", tx}}, {{"out", tout}});
+        fence->wait();
+        float result[4];
+        tout->read(result, sizeof(result));
+        for (int i = 0; i < 4; i++)
+            EXPECT_FLOAT_EQ(result[i], xv[i] + wv[i]);
+    }
+}
+
+TEST(GpuGenericOps, SharedKeyMismatchedSizeThrows)
+{
+    auto context = makeGpuGenericContext();
+    float wv4[4] = {1.f, 2.f, 3.f, 4.f};
+    float wv8[8] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+
+    cnn::GraphBuilder builderA(context);
+    auto xa = builderA.input("x", {cnn::DataType::Float32, {4}});
+    auto wa = builderA.constant({cnn::DataType::Float32, {4}, false, false}, wv4, sizeof(wv4), "mismatched_key");
+    builderA.build({{"out", builderA.add(xa, wa)}});
+
+    // Same key, different size -- must throw at compile time rather than
+    // silently binding graph B's Add node to a wrong-shaped shared buffer.
+    cnn::GraphBuilder builderB(context);
+    auto xb = builderB.input("x", {cnn::DataType::Float32, {8}});
+    auto wb = builderB.constant({cnn::DataType::Float32, {8}, false, false}, wv8, sizeof(wv8), "mismatched_key");
+    EXPECT_THROW(builderB.build({{"out", builderB.add(xb, wb)}}), std::runtime_error);
 }

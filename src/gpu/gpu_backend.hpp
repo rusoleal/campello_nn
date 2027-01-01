@@ -45,6 +45,8 @@ namespace systems::leal::campello_nn
         bool isFenceSignaled(void *fenceNative) override;
         void destroyFence(void *fenceNative) override;
 
+        uint32_t debugResourceCount() override;
+
         // Forward-declared publicly, same reasoning as DirectMlBackend::Impl —
         // free helper functions in gpu_backend.cpp's anonymous namespace take
         // `Impl*`, so it can't be a private nested type.

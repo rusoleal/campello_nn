@@ -124,3 +124,9 @@ std::shared_ptr<Fence> Context::dispatch(
     auto fd = new FenceData{data->backend.get(), fenceNative};
     return std::shared_ptr<Fence>(new Fence((void *)fd));
 }
+
+uint32_t Context::debugGpuBufferCount() const
+{
+    auto data = (ContextData *)native;
+    return data->backend->debugResourceCount();
+}

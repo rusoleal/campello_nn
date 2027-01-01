@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+### Added
+- `GraphBuilder::constant()` takes a `sharedKey`: graphs compiled against one `Context` share the
+  buffer of a weight with the same key (`GpuGeneric`).
+- `GraphBuilder::buildAndSerialize()`: the compiled graph and its cache bytes from one copy of the IR.
+
+### Changed
+- CPU: a graph runs on one thread team instead of a thread pool hand-off per operation, and Q4_K and
+  Q6_K matmuls use ggml's integer AVX2 kernels. Those round the activation to 8 bits, as ggml does,
+  so their results are approximate on AVX2. Together with faster decoding, `llama3.1_8b` went from
+  15.9 s to about 0.22 s per token.
+- `GpuGeneric`: constants are packed into shared buffers, long graphs and large quantized matmuls are
+  split into several command buffers (macOS stops one that runs too long), and on Metal the GGML
+  quantized and GQA matmuls reduce each output element over a whole threadgroup.
+- `campello_gpu` 1.2.0 (was 0.18.0), and `campello_image` 0.14.0 (was 0.5.0) in the model tests
+  and the benchmark.
+- macOS/iOS: OBJCXX isn't enabled any more; `mps_backend.mm` compiles as CXX, and clang picks
+  Objective-C++ from the extension. `campello_gpu` has `.mm` files now, and enabling the language
+  after fetching it broke CMake's generate step.
+
+### Fixed
+- Q6_K weights were decoded in the wrong order, on every backend.
+- `GpuGeneric`, with constants packed into shared buffers: a Conv2d fused with its bias and Relu
+  read the start of the shared buffer instead of its bias (YuNet saw a face in every image), and
+  folding BatchNorm into a Conv2d crashed (ResNet-50).
+- Tests: the GPU backends' Q4_K and Q6_K matmuls are checked against an exact decoder, not against
+  the CPU backend, which rounds the activation to 8 bits on AVX2 since its ggml-parity kernels.
+
 ## [0.5.0] - 2026-07-12
 
 ### Added

@@ -111,6 +111,52 @@ namespace
                 v[i] = (size_t)readPod<uint32_t>();
             return v;
         }
+
+        // ---- Skip variants: advance past a field without allocating/copying
+        // it. Same bounds validation as the read* equivalents (still throws
+        // on a truncated buffer), used where a caller only needs *some* of a
+        // node's fields (see deserializeGraphIRHeader() below) and the field
+        // being skipped may be large (constantBytes, for a weight tensor).
+
+        void skipRaw(size_t n)
+        {
+            requireAvailable(n);
+            offset += n;
+        }
+
+        template <typename T>
+        void skipPod()
+        {
+            skipRaw(sizeof(T));
+        }
+
+        // Matches writeBytes()'s format (uint64 length prefix + payload).
+        void skipBytesField()
+        {
+            uint64_t n = readPod<uint64_t>();
+            skipRaw((size_t)n);
+        }
+
+        // Matches writeString()'s format (uint32 length prefix + chars).
+        void skipStringField()
+        {
+            uint32_t n = readPod<uint32_t>();
+            skipRaw(n);
+        }
+
+        // Matches writeInt64Vector()'s format (uint32 count + count*int64).
+        void skipInt64VectorField()
+        {
+            uint32_t n = readPod<uint32_t>();
+            skipRaw((size_t)n * sizeof(int64_t));
+        }
+
+        // Matches writeSizeVector()'s format (uint32 count + count*uint32).
+        void skipSizeVectorField()
+        {
+            uint32_t n = readPod<uint32_t>();
+            skipRaw((size_t)n * sizeof(uint32_t));
+        }
     };
 
     void writeNode(Writer &w, const Node &node)
@@ -203,6 +249,36 @@ namespace
 
         return node;
     }
+
+    // Mirrors readNode()'s field order exactly (must stay in lockstep with
+    // writeNode()), reading only kind/dataType/shape/name and skipping every
+    // other field -- in particular constantBytes, which is the one that
+    // actually matters for a weight-heavy graph (see GraphIRNodeHeader's doc
+    // comment in ir_serialization.hpp for why this exists).
+    GraphIRNodeHeader readNodeHeader(Reader &r)
+    {
+        GraphIRNodeHeader header;
+        header.kind = (OpKind)r.readPod<uint8_t>();
+        r.skipSizeVectorField(); // inputs
+        header.dataType = (DataType)r.readPod<uint8_t>();
+        header.shape = r.readInt64Vector();
+        header.name = r.readString();
+        r.skipBytesField(); // constantBytes
+        r.skipInt64VectorField(); // intAttr0
+        r.skipInt64VectorField(); // intAttr1
+        r.skipPod<int32_t>(); // axis
+        r.skipPod<float>(); // floatAttr0
+        r.skipPod<float>(); // floatAttr1
+
+        // Conv2dDescriptor: 9 x int64
+        r.skipRaw(9 * sizeof(int64_t));
+        // Pool2dDescriptor: 8 x int64
+        r.skipRaw(8 * sizeof(int64_t));
+        // ResizeDescriptor: 2 x int64 + 4 x uint8
+        r.skipRaw(2 * sizeof(int64_t) + 4 * sizeof(uint8_t));
+
+        return header;
+    }
 }
 
 std::vector<uint8_t> systems::leal::campello_nn::serializeGraphIR(const GraphIR &ir)
@@ -251,4 +327,32 @@ GraphIR systems::leal::campello_nn::deserializeGraphIR(const uint8_t *data, size
     }
 
     return ir;
+}
+
+GraphIRHeader systems::leal::campello_nn::deserializeGraphIRHeader(const uint8_t *data, size_t size)
+{
+    Reader r(data, size);
+    uint32_t magic = r.readPod<uint32_t>();
+    if (magic != kMagic)
+        throw std::runtime_error("campello_nn: deserializeGraphIRHeader() bad magic — not a serialized campello_nn graph");
+    uint32_t version = r.readPod<uint32_t>();
+    if (version != kVersion)
+        throw std::runtime_error("campello_nn: deserializeGraphIRHeader() unsupported version " + std::to_string(version));
+
+    GraphIRHeader header;
+    uint32_t nodeCount = r.readPod<uint32_t>();
+    header.nodes.reserve(nodeCount);
+    for (uint32_t i = 0; i < nodeCount; i++)
+        header.nodes.push_back(readNodeHeader(r));
+
+    uint32_t outputCount = r.readPod<uint32_t>();
+    header.outputs.reserve(outputCount);
+    for (uint32_t i = 0; i < outputCount; i++)
+    {
+        std::string name = r.readString();
+        size_t nodeIndex = (size_t)r.readPod<uint32_t>();
+        header.outputs.push_back({name, nodeIndex});
+    }
+
+    return header;
 }

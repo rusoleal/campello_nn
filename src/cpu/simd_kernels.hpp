@@ -38,33 +38,6 @@ namespace systems::leal::campello_nn
         T operator()(T x, T y) const { return x * y; }
     };
 
-    // Maps an output multi-index to the corresponding flat index into a
-    // (possibly lower-rank, possibly broadcast) operand — see ops.cpp's
-    // original comment on this; duplicated here since both the default-arch
-    // and AVX2 instantiations of evalBroadcastBinaryOpImpl need it.
-    inline int64_t simdBroadcastInputIndex(const std::vector<int64_t> &outIdx, const std::vector<int64_t> &inShape,
-                                            const std::vector<int64_t> &inStrides)
-    {
-        size_t outRank = outIdx.size();
-        size_t inRank = inShape.size();
-        size_t offset = outRank - inRank;
-        int64_t flat = 0;
-        for (size_t i = 0; i < inRank; i++)
-        {
-            int64_t coord = inShape[i] == 1 ? 0 : outIdx[offset + i];
-            flat += coord * inStrides[i];
-        }
-        return flat;
-    }
-
-    inline CpuValue simdMakeFloatValue(const std::vector<int64_t> &shape)
-    {
-        CpuValue v;
-        v.shape = shape;
-        v.dataType = DataType::Float32;
-        v.bytes.resize(numElements(shape) * sizeof(float));
-        return v;
-    }
 
     // --- Arch-templated kernel bodies -------------------------------------
     // Each is the exact same logic as the corresponding eval* function added
@@ -81,13 +54,18 @@ namespace systems::leal::campello_nn
 
         const CpuValue &a = values[node.inputs[0]];
         const CpuValue &b = values[node.inputs[1]];
-        out = simdMakeFloatValue(node.shape);
 
+        // Stage 1 of the graph-team redesign: called only from evalNode's
+        // ith==0-only gate (ops.cpp), so this runs the full range inline --
+        // calling parallelFor() here would deadlock (every other thread is
+        // parked in the graph team's node loop, not servicing parallelFor()'s
+        // handoff). Stage 3 (not part of this change) may convert this to
+        // real ith/nth splitting.
         if (a.shape == node.shape && b.shape == node.shape)
         {
             int64_t n = (int64_t)out.floatCount();
-            parallelFor(0, n, kElementwiseGrain, [&](int64_t begin, int64_t end)
-                        {
+            [&](int64_t begin, int64_t end)
+            {
                 int64_t i = begin;
                 for (; i + width <= end; i += width)
                 {
@@ -96,22 +74,52 @@ namespace systems::leal::campello_nn
                     op(va, vb).store_unaligned(out.f() + i);
                 }
                 for (; i < end; i++)
-                    out.f()[i] = op(a.f()[i], b.f()[i]); });
+                    out.f()[i] = op(a.f()[i], b.f()[i]);
+            }(0, n);
             return;
         }
 
+        // Broadcast case: for each output axis, the stride to advance the
+        // corresponding operand's flat index by (0 if that axis doesn't
+        // exist in the operand at all -- a shorter rank implies leading
+        // size-1 axes -- or is itself size-1 there, i.e. actually broadcast;
+        // otherwise the operand's own row-major stride). Computed once
+        // instead of the old per-ELEMENT unravelIndex() call (each
+        // allocating its own std::vector) -- same reasoning as evalConcat's
+        // and evalTranspose's block/stride-based rewrites: this is a very
+        // common path in practice (e.g. campello_llm's attention-score
+        // scaling broadcasts a single scalar against the full scores
+        // tensor, and RoPE broadcasts a [1,headDim] cos/sin table).
         auto aStrides = rowMajorStrides(a.shape);
         auto bStrides = rowMajorStrides(b.shape);
+        size_t outRank = node.shape.size();
+        size_t aOffset = outRank - a.shape.size();
+        size_t bOffset = outRank - b.shape.size();
+        std::vector<int64_t> aAxisStride(outRank, 0);
+        std::vector<int64_t> bAxisStride(outRank, 0);
+        for (size_t i = aOffset; i < outRank; i++)
+            aAxisStride[i] = a.shape[i - aOffset] == 1 ? 0 : aStrides[i - aOffset];
+        for (size_t i = bOffset; i < outRank; i++)
+            bAxisStride[i] = b.shape[i - bOffset] == 1 ? 0 : bStrides[i - bOffset];
+
         int64_t total = numElements(node.shape);
-        parallelFor(0, total, kElementwiseGrain, [&](int64_t begin, int64_t end)
-                    {
+        [&](int64_t begin, int64_t end)
+        {
             for (int64_t flat = begin; flat < end; flat++)
             {
-                auto outIdx = unravelIndex(flat, node.shape);
-                int64_t aIdx = simdBroadcastInputIndex(outIdx, a.shape, aStrides);
-                int64_t bIdx = simdBroadcastInputIndex(outIdx, b.shape, bStrides);
+                int64_t rem = flat;
+                int64_t aIdx = 0;
+                int64_t bIdx = 0;
+                for (int64_t d = static_cast<int64_t>(outRank) - 1; d >= 0; d--)
+                {
+                    int64_t coord = rem % node.shape[static_cast<size_t>(d)];
+                    rem /= node.shape[static_cast<size_t>(d)];
+                    aIdx += coord * aAxisStride[static_cast<size_t>(d)];
+                    bIdx += coord * bAxisStride[static_cast<size_t>(d)];
+                }
                 out.f()[flat] = op(a.f()[aIdx], b.f()[bIdx]);
-            } });
+            }
+        }(0, total);
     }
 
     template <class Arch>
@@ -121,10 +129,10 @@ namespace systems::leal::campello_nn
         constexpr int64_t width = Batch::size;
 
         const CpuValue &x = values[node.inputs[0]];
-        out = simdMakeFloatValue(node.shape);
         int64_t n = (int64_t)out.floatCount();
-        parallelFor(0, n, kElementwiseGrain, [&](int64_t begin, int64_t end)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's comment).
+        [&](int64_t begin, int64_t end)
+        {
             int64_t i = begin;
             for (; i + width <= end; i += width)
             {
@@ -135,7 +143,8 @@ namespace systems::leal::campello_nn
             {
                 float v = x.f()[i];
                 out.f()[i] = 0.5f * v * (1.0f + std::erf(v * 0.70710678118654752f));
-            } });
+            }
+        }(0, n);
     }
 
     template <class Arch>
@@ -145,10 +154,10 @@ namespace systems::leal::campello_nn
         constexpr int64_t width = Batch::size;
 
         const CpuValue &x = values[node.inputs[0]];
-        out = simdMakeFloatValue(node.shape);
         int64_t n = (int64_t)out.floatCount();
-        parallelFor(0, n, kElementwiseGrain, [&](int64_t begin, int64_t end)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's comment).
+        [&](int64_t begin, int64_t end)
+        {
             int64_t i = begin;
             for (; i + width <= end; i += width)
             {
@@ -156,7 +165,8 @@ namespace systems::leal::campello_nn
                 xsimd::max(v, Batch(0.0f)).store_unaligned(out.f() + i);
             }
             for (; i < end; i++)
-                out.f()[i] = std::max(x.f()[i], 0.0f); });
+                out.f()[i] = std::max(x.f()[i], 0.0f);
+        }(0, n);
     }
 
     template <class Arch>
@@ -166,10 +176,10 @@ namespace systems::leal::campello_nn
         constexpr int64_t width = Batch::size;
 
         const CpuValue &x = values[node.inputs[0]];
-        out = simdMakeFloatValue(node.shape);
         int64_t n = (int64_t)out.floatCount();
-        parallelFor(0, n, kElementwiseGrain, [&](int64_t begin, int64_t end)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's comment).
+        [&](int64_t begin, int64_t end)
+        {
             int64_t i = begin;
             for (; i + width <= end; i += width)
             {
@@ -177,7 +187,8 @@ namespace systems::leal::campello_nn
                 (1.0f / (1.0f + xsimd::exp(-v))).store_unaligned(out.f() + i);
             }
             for (; i < end; i++)
-                out.f()[i] = 1.0f / (1.0f + std::exp(-x.f()[i])); });
+                out.f()[i] = 1.0f / (1.0f + std::exp(-x.f()[i]));
+        }(0, n);
     }
 
     template <class Arch>
@@ -189,13 +200,13 @@ namespace systems::leal::campello_nn
         const CpuValue &x = values[node.inputs[0]];
         const CpuValue &scale = values[node.inputs[1]];
         const CpuValue &bias = values[node.inputs[2]];
-        out = simdMakeFloatValue(node.shape);
         int64_t lastDim = node.shape.back();
         int64_t outerTotal = numElements(node.shape) / lastDim;
         float eps = node.floatAttr0;
 
-        parallelFor(0, outerTotal, kRowGrain, [&](int64_t obegin, int64_t oend)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's comment).
+        [&](int64_t obegin, int64_t oend)
+        {
             for (int64_t o = obegin; o < oend; o++)
             {
                 const float *row = x.f() + o * lastDim;
@@ -235,7 +246,8 @@ namespace systems::leal::campello_nn
                 }
                 for (; k < lastDim; k++)
                     outRow[k] = (row[k] - mean) * invStd * scale.f()[k] + bias.f()[k];
-            } });
+            }
+        }(0, outerTotal);
     }
 
     template <class Arch>
@@ -246,13 +258,13 @@ namespace systems::leal::campello_nn
 
         const CpuValue &x = values[node.inputs[0]];
         const CpuValue &scale = values[node.inputs[1]];
-        out = simdMakeFloatValue(node.shape);
         int64_t lastDim = node.shape.back();
         int64_t outerTotal = numElements(node.shape) / lastDim;
         float eps = node.floatAttr0;
 
-        parallelFor(0, outerTotal, kRowGrain, [&](int64_t obegin, int64_t oend)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's comment).
+        [&](int64_t obegin, int64_t oend)
+        {
             for (int64_t o = obegin; o < oend; o++)
             {
                 const float *row = x.f() + o * lastDim;
@@ -279,7 +291,8 @@ namespace systems::leal::campello_nn
                 }
                 for (; k < lastDim; k++)
                     outRow[k] = row[k] * invRms * scale.f()[k];
-            } });
+            }
+        }(0, outerTotal);
     }
 
     template <class Arch>
@@ -293,7 +306,6 @@ namespace systems::leal::campello_nn
         const CpuValue &variance = values[node.inputs[2]];
         const CpuValue &scale = values[node.inputs[3]];
         const CpuValue &bias = values[node.inputs[4]];
-        out = simdMakeFloatValue(node.shape);
         float eps = node.floatAttr0;
 
         int64_t N = node.shape[0], C = node.shape[1], H = node.shape[2], W = node.shape[3];
@@ -301,8 +313,9 @@ namespace systems::leal::campello_nn
         for (int64_t c = 0; c < C; c++)
             invStd[c] = 1.0f / std::sqrt(variance.f()[c] + eps);
 
-        parallelFor(0, N * C, kNCUnitGrain, [&](int64_t begin, int64_t end)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's comment).
+        [&](int64_t begin, int64_t end)
+        {
             for (int64_t nc = begin; nc < end; nc++)
             {
                 int64_t c = nc % C;
@@ -319,7 +332,8 @@ namespace systems::leal::campello_nn
                 }
                 for (; k < spatial; k++)
                     outPlane[k] = (plane[k] - m) * inv * s + b;
-            } });
+            }
+        }(0, N * C);
     }
 
     template <class Arch>
@@ -331,14 +345,14 @@ namespace systems::leal::campello_nn
         const CpuValue &x = values[node.inputs[0]];
         const CpuValue &scale = values[node.inputs[1]];
         const CpuValue &bias = values[node.inputs[2]];
-        out = simdMakeFloatValue(node.shape);
         float eps = node.floatAttr0;
 
         int64_t N = node.shape[0], C = node.shape[1], H = node.shape[2], W = node.shape[3];
         int64_t spatial = H * W;
 
-        parallelFor(0, N * C, kNCUnitGrain, [&](int64_t begin, int64_t end)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's comment).
+        [&](int64_t begin, int64_t end)
+        {
             for (int64_t nc = begin; nc < end; nc++)
             {
                 int64_t c = nc % C;
@@ -377,7 +391,8 @@ namespace systems::leal::campello_nn
                 }
                 for (; k < spatial; k++)
                     outPlane[k] = (plane[k] - mean) * invStd * s + b;
-            } });
+            }
+        }(0, N * C);
     }
 
     template <class Arch>
@@ -388,7 +403,6 @@ namespace systems::leal::campello_nn
 
         const CpuValue &a = values[node.inputs[0]];
         const CpuValue &b = values[node.inputs[1]];
-        out = simdMakeFloatValue(node.shape);
 
         size_t rank = a.shape.size();
         int64_t M = a.shape[rank - 2];
@@ -396,8 +410,11 @@ namespace systems::leal::campello_nn
         int64_t N = b.shape[rank - 1];
         int64_t batchCount = numElements(node.shape) / (M * N);
 
-        parallelFor(0, batchCount * M, kMatmulRowGrain, [&](int64_t begin, int64_t end)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's
+        // comment). Stage 3 (not part of this change) may convert this to real
+        // ith/nth row-range splitting.
+        [&](int64_t begin, int64_t end)
+        {
             for (int64_t idx = begin; idx < end; idx++)
             {
                 int64_t batch = idx / M;
@@ -430,7 +447,8 @@ namespace systems::leal::campello_nn
                             outRow[n] += aVal * bRow[n];
                     }
                 }
-            } });
+            }
+        }(0, batchCount * M);
     }
 
     template <class Arch>
@@ -442,14 +460,14 @@ namespace systems::leal::campello_nn
         const CpuValue &a = values[node.inputs[0]];
         const CpuValue &b = values[node.inputs[1]];
         const CpuValue &c = values[node.inputs[2]];
-        out = simdMakeFloatValue(node.shape);
 
         int64_t M = a.shape[0], K = a.shape[1], N = b.shape[1];
         float alpha = node.floatAttr0, beta = node.floatAttr1;
         size_t cElems = c.floatCount();
 
-        parallelFor(0, M, kMatmulRowGrain, [&](int64_t mbegin, int64_t mend)
-                    {
+        // Stage 1: ith==0-only gate, run inline (see evalBroadcastBinaryOpImpl's comment).
+        [&](int64_t mbegin, int64_t mend)
+        {
             for (int64_t m = mbegin; m < mend; m++)
             {
                 const float *aRow = a.f() + m * K;
@@ -496,7 +514,8 @@ namespace systems::leal::campello_nn
                     float cv = cElems == 1 ? c.f()[0] : (cElems == (size_t)N ? c.f()[n] : c.f()[m * N + n]);
                     outRow[n] = alpha * outRow[n] + beta * cv;
                 }
-            } });
+            }
+        }(0, M);
     }
 
 #if !(defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) && \

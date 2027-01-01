@@ -4,13 +4,32 @@
 // verbatim); the weight buffer holds raw GGML block bytes, dequantized
 // per-element inline rather than expanded to a dense float buffer up front.
 //
-// Same 1D column-tiling dispatch shape as matmul.metal: campello_gpu's
-// Metal dispatch uses the pipeline's threadExecutionWidth as the
-// threadgroup size, so we gate to the first tileWidth threads and have
-// each compute one output column. Unlike matmul.metal there is no
-// separate batch dispatch dimension — `rows` already folds batchCount*M
-// (mirroring MpsBackend's kernel, where the weight matrix is shared
-// across the batch and only the activation/output are batch-indexed).
+// One threadgroup computes one output element (one (row, n) pair) --
+// `reductionWidth` lanes (must equal the pipeline's real threadExecutionWidth,
+// since campello_gpu's dispatchWorkgroups() always spawns exactly that many
+// threads per threadgroup — see gpu_backend.cpp's dispatch-sizing call site)
+// each stride over k by reductionWidth and combine their partial dot products
+// via an explicit threadgroup-memory tree reduction. Unlike the old version
+// (one thread alone serially decoding an entire output row), lane L reads
+// flatIdx L, L+reductionWidth, L+2*reductionWidth, ... within the SAME row
+// -- adjacent lanes decode adjacent elements of the same GGML block on every
+// step, instead of each of the n threads in a threadgroup scanning a
+// completely unrelated row with no locality between them. dequantizedWeight()
+// itself needed no changes: it already takes an arbitrary flatIdx and
+// resolves the owning block/offset from scratch, so it doesn't care which
+// lane calls it or in what order.
+//
+// Reduction is a manual threadgroup-memory tree, not simd_sum(): measured on
+// this project's Intel UHD 630 dev hardware, simd_sum() silently under-reduced
+// here (came back with roughly half the true dot product) even though
+// dispatching threadExecutionWidth() threads per threadgroup is supposed to
+// guarantee exactly one full simdgroup -- likely a driver/compiler quirk
+// where this kernel's heavy 12-way dequant-format branching makes its actual
+// execution width diverge from what threadExecutionWidth() reports. Caught
+// only via an exact numeric cross-check against the CPU backend (the wrong
+// values were plausible-looking, not NaN/crash), so treat any future
+// simd-collective addition in a GPU shader here with the same suspicion until
+// verified the same way.
 
 struct Params
 {
@@ -18,7 +37,7 @@ struct Params
     uint k;
     uint n;
     uint ggmlType;
-    uint tileWidth;
+    uint reductionWidth;
     uint pad0;
     uint pad1;
     uint pad2;
@@ -334,8 +353,13 @@ static inline float dequant_q6_k(device const uchar *bytes, uint flatIdx)
 
     uint ni = offset / 128u;
     uint withinN = offset % 128u;
-    uint l = withinN / 4u;
-    uint which = withinN % 4u;
+    // ggml's actual reference (dequantize_row_q6_K) writes the four decoded
+    // values for a given l to output positions l+0/32/64/96, not interleaved
+    // as l*4+which -- see campello_cpu_threading_investigation's Q6_K
+    // ordering bug fix (ggml_fused_matmul.hpp::ggmlDotBlockQ6_K) for the
+    // full writeup. which selects one of the four 32-wide spread slots.
+    uint which = withinN / 32u;
+    uint l = withinN % 32u;
 
     device const uchar *ql = qlBase + ni * 64u;
     device const uchar *qh = qhBase + ni * 32u;
@@ -413,21 +437,33 @@ kernel void computeMain(const device float *activation [[buffer(0)]],
                          uint3 groupId [[threadgroup_position_in_grid]],
                          uint3 localId [[thread_position_in_threadgroup]])
 {
-    if (localId.x >= params.tileWidth)
-        return;
-    uint n = groupId.x * params.tileWidth + localId.x;
+    uint n = groupId.x;
     uint row = groupId.y;
     if (row >= params.rows || n >= params.n)
         return;
 
+    uint lane = localId.x;
+    uint width = params.reductionWidth;
     uint K = params.k;
     uint weightBase = n * K;
-    float sum = 0.0f;
-    for (uint kk = 0u; kk < K; ++kk)
+
+    float partial = 0.0f;
+    for (uint kk = lane; kk < K; kk += width)
     {
         float a = activation[row * K + kk];
         float w = dequantizedWeight(weightRaw, params.ggmlType, weightBase + kk);
-        sum += a * w;
+        partial += a * w;
     }
-    outputBuf[row * params.n + n] = sum;
+
+    threadgroup float shared[128];
+    shared[lane] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = width / 2u; stride > 0u; stride /= 2u)
+    {
+        if (lane < stride)
+            shared[lane] += shared[lane + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane == 0u)
+        outputBuf[row * params.n + n] = shared[0];
 }

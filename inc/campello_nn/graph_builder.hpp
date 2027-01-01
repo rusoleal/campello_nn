@@ -35,7 +35,30 @@ namespace systems::leal::campello_nn
         ~GraphBuilder();
 
         Operand input(const std::string &name, const TensorDescriptor &desc);
-        Operand constant(const TensorDescriptor &desc, const void *data, size_t size);
+
+        /**
+         * @brief Creates a Constant node from `data`/`size`, copied into the graph's IR.
+         *
+         * @param sharedKey If non-empty, backends that support it (currently only
+         * GpuGeneric) may reuse a single backend buffer for every Constant across every
+         * graph compiled against the same `Context` that passes the same `sharedKey` --
+         * intended for weight tensors that are byte-identical across multiple graphs
+         * built from the same underlying model (e.g. a decode graph and a batched-
+         * prefill graph both binding the same `"model.layers.0...weight"` tensor),
+         * avoiding a second resident copy of the weight. A mismatched size/dtype for a
+         * repeated key throws at compile time rather than silently binding the wrong
+         * buffer.
+         *
+         * **Caller-enforced precondition**: `sharedKey` values must be unique across
+         * different logical weight sets that share a `Context` -- safe as long as one
+         * `Context` is only ever used to compile graphs from a single loaded model (the
+         * existing pattern everywhere in this codebase); reusing a `Context` across two
+         * different checkpoints with colliding tensor names would silently serve the
+         * first checkpoint's bytes into the second's graph. Leave empty (the default)
+         * for anything that isn't a stable, cross-graph-identical weight.
+         */
+        Operand constant(const TensorDescriptor &desc, const void *data, size_t size,
+                          const std::string &sharedKey = "");
 
         // elementwise / activation
         Operand add(Operand a, Operand b);
@@ -119,12 +142,33 @@ namespace systems::leal::campello_nn
         // Serializes the same backend-agnostic IR `build()` would otherwise compile,
         // without compiling it — for caching to disk (see graph_cache.hpp). Bytes are
         // versioned; reload with `deserialize()` or graph_cache.hpp's `loadGraphFrom*`.
+        //
+        // If you need *both* the compiled graph and the serialized cache bytes (the
+        // common "compile once, also write a .cache file" pattern), prefer
+        // buildAndSerialize() instead of calling this followed by build(): calling
+        // both separately means this function must take its own copy of the whole
+        // IR (since build() still needs the original afterward) — for a weight-heavy
+        // model, a real, measured multi-GB transient. buildAndSerialize() extracts
+        // the IR once and reuses it for both, with no such copy.
         std::vector<uint8_t> serialize(const std::unordered_map<std::string, Operand> &outputs);
 
         // Compiles a graph directly from bytes produced by `serialize()`, skipping
         // GraphBuilder reconstruction (op-by-op calls or re-parsing a source model
         // file). Throws std::runtime_error on corrupt/unsupported-version data.
         static std::shared_ptr<Graph> deserialize(std::shared_ptr<Context> context, const uint8_t *data, size_t size);
+
+        // Combines build() + serialize() into a single pass over one shared IR
+        // instead of two separate calls each requiring their own full copy of it
+        // (see serialize()'s doc comment above) — the preferred way to get both a
+        // compiled graph and its cacheable bytes together, e.g. for a
+        // build-or-load-from-cache decode graph. Consumes (moves out of) this
+        // builder's IR exactly once, same as a bare build() call would.
+        struct BuildAndSerializeResult
+        {
+            std::shared_ptr<Graph> graph;
+            std::vector<uint8_t> serializedGraph;
+        };
+        BuildAndSerializeResult buildAndSerialize(const std::unordered_map<std::string, Operand> &outputs);
     };
 
 } // namespace systems::leal::campello_nn
