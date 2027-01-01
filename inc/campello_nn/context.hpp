@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -70,6 +71,16 @@ namespace systems::leal::campello_nn
             const Graph &graph,
             const std::unordered_map<std::string, std::shared_ptr<Tensor>> &inputs,
             const std::unordered_map<std::string, std::shared_ptr<Tensor>> &outputs);
+
+        /**
+         * @brief Test/debug-only: number of live low-level resident-memory resources
+         * (e.g. GPU buffers) this Context's backend currently holds. 0 for every
+         * backend except GpuGeneric. Not part of the stable API surface -- exists so
+         * tests can verify cross-graph Constant-buffer reuse (see
+         * `GraphBuilder::constant()`'s `sharedKey` parameter) actually happens,
+         * without exposing internal buffer identity.
+         */
+        uint32_t debugGpuBufferCount() const;
     };
 
 } // namespace systems::leal::campello_nn

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "../universal/ggml_reference.hpp"
 #include "../universal/test_helpers.hpp"
 
 // Exercises OpKind::GgmlQuantizedMatmul on DeviceType::GpuGeneric
@@ -115,6 +116,8 @@ namespace
         cpuFence->wait();
         std::vector<float> expected(static_cast<size_t>(outFeatures));
         cpuOut->read(expected.data(), expected.size() * sizeof(float));
+        if (auto exact = refExactGgmlMatmul(ggmlType, weightBytes, inFeatures, outFeatures, activationV, 1); !exact.empty())
+            expected = exact;
 
         auto gpuContext = makeGpuGenericContext();
         cnn::GraphBuilder gpuBuilder(gpuContext);
@@ -383,7 +386,9 @@ TEST(GpuGenericQuantizationOps, GgmlQuantizedMatmul_ThreeAdjacentNodesIndependen
     };
 
     std::vector<float> expectedQ, expectedK, expectedV;
-    runThree(makeCpuContext(), expectedQ, expectedK, expectedV);
+    expectedQ = refExactGgmlMatmul(12, weightQ, kInFeatures, kOutFeaturesQ, activationV, 1);
+    expectedK = refExactGgmlMatmul(12, weightK, kInFeatures, kOutFeaturesK, activationV, 1);
+    expectedV = refExactGgmlMatmul(12, weightV, kInFeatures, kOutFeaturesV, activationV, 1);
 
     std::vector<float> resultQ, resultK, resultV;
     runThree(makeGpuGenericContext(), resultQ, resultK, resultV);
@@ -394,4 +399,75 @@ TEST(GpuGenericQuantizationOps, GgmlQuantizedMatmul_ThreeAdjacentNodesIndependen
         EXPECT_NEAR(resultK[n], expectedK[n], 1e-3f) << "k mismatch at n=" << n;
     for (int64_t n = 0; n < kOutFeaturesV; ++n)
         EXPECT_NEAR(resultV[n], expectedV[n], 1e-3f) << "v mismatch at n=" << n;
+}
+
+// gpu_backend.cpp's dispatch() splits a single GgmlQuantizedMatmul node's rows
+// into multiple sub-dispatches (each its own command buffer) once
+// rows*inFeatures*outFeatures exceeds kMaxGgmlQuantizedMatmulMacsPerDispatch
+// (3e9) -- found necessary because a single large batched-prefill matmul
+// dispatch was measured to trip macOS's GPU command-buffer watchdog on real
+// hardware. This shape (rows=3200, inFeatures=outFeatures=1024) is chosen so
+// rows*inFeatures*outFeatures ~= 3.36e9, just over the threshold, forcing
+// exactly two sub-dispatch chunks (2861 + 339 rows) -- verifies the chunked
+// output is numerically identical to the CPU backend's single-dispatch
+// reference across the chunk boundary (row 2861), not just within one chunk.
+TEST(GpuGenericQuantizationOps, GgmlQuantizedMatmul_LargeBatchCrossesMacDispatchBudget)
+{
+    constexpr int64_t kRows = 3200;
+    constexpr int64_t kInFeatures = 1024;
+    constexpr int64_t kOutFeatures = 1024;
+    constexpr int64_t kBlockSize = 32;
+
+    uint32_t state = 778899u;
+    std::vector<uint8_t> weightBytes;
+    for (int64_t b = 0; b < (kOutFeatures * kInFeatures) / kBlockSize; ++b)
+    {
+        appendHalf(weightBytes, 0.02f + 0.001f * static_cast<float>(b % 7));
+        appendRandomBytes(weightBytes, kBlockSize, state);
+    }
+
+    std::vector<float> activationV(static_cast<size_t>(kRows * kInFeatures));
+    for (size_t i = 0; i < activationV.size(); ++i)
+        activationV[i] = (static_cast<float>(static_cast<int>(i % 11) - 5)) * 0.13f;
+
+    auto run = [&](std::shared_ptr<cnn::Context> context, std::vector<float> &out) {
+        cnn::GraphBuilder builder(context);
+        auto activation = builder.input("activation", {cnn::DataType::Float32, {kRows, kInFeatures}});
+        auto weight = builder.constant({cnn::DataType::Int8, {static_cast<int64_t>(weightBytes.size())}, false, false},
+                                        weightBytes.data(), weightBytes.size());
+        auto out_op = builder.ggmlQuantizedMatmul(activation, weight, 8, {kInFeatures, kOutFeatures});
+        auto graph = builder.build({{"out", out_op}});
+
+        auto tIn = context->createTensor({cnn::DataType::Float32, {kRows, kInFeatures}, false, true});
+        auto tOut = context->createTensor({cnn::DataType::Float32, {kRows, kOutFeatures}, true, false});
+        tIn->write(activationV.data(), activationV.size() * sizeof(float));
+
+        auto fence = context->dispatch(*graph, {{"activation", tIn}}, {{"out", tOut}});
+        fence->wait();
+
+        out.resize(static_cast<size_t>(kRows * kOutFeatures));
+        tOut->read(out.data(), out.size() * sizeof(float));
+    };
+
+    std::vector<float> expected;
+    run(makeCpuContext(), expected);
+
+    std::vector<float> result;
+    run(makeGpuGenericContext(), result);
+
+    ASSERT_EQ(result.size(), expected.size());
+    // Check every row at the chunk boundary (2861) plus a spread of other rows,
+    // rather than every one of the ~3.3M elements (would make the test slow for
+    // no extra signal -- a chunking bug would corrupt whole rows near the
+    // boundary, not isolated scattered elements).
+    std::vector<int64_t> rowsToCheck = {0, 1, 1000, 2859, 2860, 2861, 2862, 2863, 3000, kRows - 1};
+    for (int64_t row : rowsToCheck)
+    {
+        for (int64_t n = 0; n < kOutFeatures; ++n)
+        {
+            size_t idx = static_cast<size_t>(row * kOutFeatures + n);
+            float tol = std::abs(expected[idx]) * 1e-3f + 1e-3f;
+            EXPECT_NEAR(result[idx], expected[idx], tol) << "mismatch at row=" << row << " n=" << n;
+        }
+    }
 }

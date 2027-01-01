@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `GraphBuilder::constant()` takes a `sharedKey`: graphs compiled against one `Context` share the
+  buffer of a weight with the same key (`GpuGeneric`).
+- `GraphBuilder::buildAndSerialize()`: the compiled graph and its cache bytes from one copy of the IR.
+
+### Changed
+- `GpuGeneric`: constants are packed into shared buffers, long graphs and large quantized matmuls are
+  split into several command buffers (macOS stops one that runs too long), and on Metal the GGML
+  quantized and GQA matmuls reduce each output element over a whole threadgroup.
+
+### Fixed
+- Q6_K weights were decoded in the wrong order on the GPU backends.
+- `GpuGeneric`, with constants packed into shared buffers: a Conv2d fused with its bias and Relu
+  read the start of the shared buffer instead of its bias (YuNet saw a face in every image), and
+  folding BatchNorm into a Conv2d crashed (ResNet-50).
+- Tests: the GPU backends' Q4_K and Q6_K matmuls are checked against an exact decoder, not against
+  the CPU backend, which rounds the activation to 8 bits on AVX2 since its ggml-parity kernels.
+
 ## [0.5.0] - 2026-07-12
 
 ### Added

@@ -77,7 +77,8 @@ Operand GraphBuilder::input(const std::string &name, const TensorDescriptor &des
     return Operand(native, data->ir.nodes.size() - 1);
 }
 
-Operand GraphBuilder::constant(const TensorDescriptor &desc, const void *bytes, size_t size)
+Operand GraphBuilder::constant(const TensorDescriptor &desc, const void *bytes, size_t size,
+                                const std::string &sharedKey)
 {
     auto data = (GraphBuilderData *)native;
     Node node;
@@ -85,6 +86,11 @@ Operand GraphBuilder::constant(const TensorDescriptor &desc, const void *bytes, 
     node.dataType = desc.dataType;
     node.shape = desc.shape;
     node.constantBytes.assign((const uint8_t *)bytes, (const uint8_t *)bytes + size);
+    // Reuses the Input-only `name` field as a cross-graph sharing key for Constant
+    // nodes -- see the doc comment on the public GraphBuilder::constant() overload.
+    // Only OpKind::Input reads `name` elsewhere, so this doesn't collide with any
+    // existing meaning.
+    node.name = sharedKey;
     data->ir.nodes.push_back(std::move(node));
     return Operand(native, data->ir.nodes.size() - 1);
 }
@@ -784,6 +790,31 @@ std::vector<uint8_t> GraphBuilder::serialize(const std::unordered_map<std::strin
         ir.outputs.push_back({name, op.nodeId});
     }
     return serializeGraphIR(ir);
+}
+
+GraphBuilder::BuildAndSerializeResult GraphBuilder::buildAndSerialize(const std::unordered_map<std::string, Operand> &outputs)
+{
+    auto data = (GraphBuilderData *)native;
+    // Same move as build() (see its doc comment): only one full copy of the
+    // IR ever exists past this point, shared by both the serialize step below
+    // (which reads `ir` by const-reference, no additional copy) and the
+    // compile step, instead of build()/serialize() each taking their own
+    // separate copy when called back-to-back.
+    GraphIR ir = std::move(data->ir);
+    for (auto &[name, op] : outputs)
+    {
+        requireSameBuilder(op.builder, native);
+        ir.outputs.push_back({name, op.nodeId});
+    }
+
+    BuildAndSerializeResult result;
+    result.serializedGraph = serializeGraphIR(ir);
+
+    auto ctxData = (ContextData *)data->context->native;
+    void *compiled = ctxData->backend->compileGraph(std::move(ir));
+    auto gd = new GraphData{ctxData->backend.get(), compiled};
+    result.graph = std::shared_ptr<Graph>(new Graph((void *)gd));
+    return result;
 }
 
 std::shared_ptr<Graph> GraphBuilder::deserialize(std::shared_ptr<Context> context, const uint8_t *data, size_t size)

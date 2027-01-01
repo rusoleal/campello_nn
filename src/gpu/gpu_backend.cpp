@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -259,24 +260,36 @@ namespace
         uint32_t tileWidth;
         uint32_t pad0, pad1, pad2;
     };
-    // GgmlQuantizedMatmul: same column-tiling dispatch as ParamsMatMul, but
-    // `rows` already folds batchCount*M (the weight matrix has no batch
-    // dimension — see ggml_quantized_matmul.metal's comment) and `ggmlType`
+    // GgmlQuantizedMatmul: one threadgroup per output element (dispatchX =
+    // outFeatures, not ceil(outFeatures/width) — see
+    // ggml_quantized_matmul.metal's doc comment), cooperatively reducing over
+    // k instead of one thread per output column. `rows` already folds
+    // batchCount*M (the weight matrix has no batch dimension) and `ggmlType`
     // selects which GGML block format to dequantize.
     struct ParamsGgmlQuantizedMatmul
     {
         uint32_t rows, k, n, ggmlType;
-        uint32_t tileWidth;
+        // reductionWidth: threads per threadgroup cooperatively reducing one
+        // output element's k-dimension dot product -- must exactly equal the
+        // pipeline's threadExecutionWidth (see the dispatch-sizing call site).
+        uint32_t reductionWidth;
         uint32_t pad0, pad1, pad2;
     };
-    // GqaMatMul: same column-tiling dispatch as ParamsMatMul, but `b` has only
+    // GqaMatMul: one threadgroup per output element (dispatchX = n, not
+    // ceil(n/width) — see gqa_matmul.metal's doc comment), cooperatively
+    // reducing over k instead of one thread per output column. `b` has only
     // `batchA / groupSize` batches (never physically replicated up to batchA —
     // see GraphBuilder::gqaMatMul()'s doc comment) and `transposeB` selects
     // which of `b`'s two possible layouts gqa_matmul.metal/.comp read.
     struct ParamsGqaMatMul
     {
         uint32_t m, k, n, batchA;
-        uint32_t groupSize, transposeB, tileWidth;
+        // On Metal: reductionWidth, threads per threadgroup cooperatively
+        // reducing one output element's k-dimension dot product (must exactly
+        // equal the pipeline's threadExecutionWidth). On other platforms
+        // (still the old per-thread-column kernel): tileWidth, output columns
+        // per threadgroup. See the dispatch-sizing call site's #if.
+        uint32_t groupSize, transposeB, reductionWidth;
         uint32_t pad0;
     };
     // For LayerNorm/RmsNorm's row-per-workgroup dispatch (see those shaders'
@@ -800,6 +813,16 @@ namespace
         bool usesIm2Col = false;          // true for Conv2d using the im2col+GEMM path
         bool fusedWithBiasRelu = false;   // true for Conv2d fused with Add[bias] + ReLU
         std::shared_ptr<cgpu::Buffer> output;       // null for Input
+        // Only meaningful for OpKind::Constant nodes packed into a shared,
+        // multi-constant buffer by the consolidation pass in compileGraph()
+        // (see its doc comment) -- `output` then points at that *shared*
+        // buffer, and `outputOffset`/`outputSize` locate this node's own
+        // region within it. Zero/zero for every other node (including
+        // constants that stayed individually allocated), where `output`'s
+        // own full length is this node's size, same as before consolidation
+        // existed.
+        uint64_t outputOffset = 0;
+        uint64_t outputSize = 0;
         std::shared_ptr<cgpu::Buffer> paramsBuffer;  // null for Input/Constant/Concat
         // Only used when usesIm2Col == true:
         std::shared_ptr<cgpu::Buffer> im2ColOutput;       // im2col intermediate matrix
@@ -809,6 +832,9 @@ namespace
         size_t fusedReluIdx = SIZE_MAX;
         size_t fusedBiasInputIdx = SIZE_MAX;
         std::shared_ptr<cgpu::Buffer> fusedBiasBuffer;
+        // The bias may be packed into a shared constant buffer, see outputOffset.
+        uint64_t fusedBiasOffset = 0;
+        uint64_t fusedBiasSize = 0;
         // Only used when fusedWithBatchNormRelu == true:
         bool fusedWithBatchNormRelu = false;
         size_t fusedBatchNormIdx = SIZE_MAX;
@@ -816,6 +842,13 @@ namespace
         std::shared_ptr<cgpu::Buffer> fusedScaleBuffer;
         std::shared_ptr<cgpu::Buffer> fusedFoldedBiasBuffer;
         uint64_t dispatchX = 0, dispatchY = 1, dispatchZ = 1;
+        // Only used for OpKind::GgmlQuantizedMatmul: the weight matrix's inner
+        // (contraction) dimension, needed at dispatch() time (alongside
+        // dispatchX==outFeatures and dispatchY==rows) to compute per-row-chunk
+        // byte offsets into the activation/output buffers when the M*N*K work
+        // is too large for one command buffer -- see dispatch()'s
+        // kMaxGgmlQuantizedMatmulMacsPerDispatch doc comment.
+        uint64_t ggmlQuantizedMatmulInFeatures = 0;
         uint64_t im2colDispatchX = 1, im2colDispatchY = 1;
         uint64_t convGemmDispatchX = 1, convGemmDispatchY = 1;
         std::vector<ConcatPiece> concatPieces; // only populated for OpKind::Concat
@@ -870,6 +903,25 @@ struct GpuBackend::Impl
     std::unordered_map<OpKindDataTypeKey, OpResources, OpKindDataTypeKeyHash> opResources;
     std::unordered_map<OpKindDataTypeKey, OpResources, OpKindDataTypeKeyHash> internalOpResources;
     std::unordered_map<DataType, OpResources> broadcastBinaryResources;
+
+    // One entry per distinct Constant `sharedKey` (see GraphBuilder::constant()'s
+    // doc comment) ever compiled against this Impl's Context. Populated the first
+    // time a graph compiles a Constant with a given key, consulted by every later
+    // graph compiled against the same Context so they bind the exact same buffer
+    // region instead of uploading a second copy -- this is how the decode graph and
+    // a later batched-prefill graph end up sharing one resident copy of the model's
+    // weights. Never evicted (matches "weights live as long as the Context does",
+    // already true today for a single resident graph). Kept alive independently of
+    // any one CompiledGraph's lifetime via this shared_ptr, so destroying the graph
+    // that first populated an entry doesn't invalidate it for graphs still using it.
+    struct SharedConstantEntry
+    {
+        std::shared_ptr<cgpu::Buffer> buffer;
+        uint64_t offset;
+        uint64_t size;
+        DataType dataType;
+    };
+    std::unordered_map<std::string, SharedConstantEntry> sharedConstants;
 
     OpResources &resourcesFor(OpKind kind, DataType dt)
     {
@@ -1169,6 +1221,12 @@ void *GpuBackend::compileGraph(GraphIR ir)
             ir.nodes[scaleIdx].kind != OpKind::Constant ||
             ir.nodes[biasIdx].kind != OpKind::Constant)
             continue;
+        // The fold below reads them as floats.
+        if (ir.nodes[meanIdx].dataType != DataType::Float32 ||
+            ir.nodes[varIdx].dataType != DataType::Float32 ||
+            ir.nodes[scaleIdx].dataType != DataType::Float32 ||
+            ir.nodes[biasIdx].dataType != DataType::Float32)
+            continue;
 
         // The BN channel count must match the Conv output channel count.
         const std::vector<int64_t> &wShape = ir.nodes[node.inputs[1]].shape;
@@ -1178,6 +1236,24 @@ void *GpuBackend::compileGraph(GraphIR ir)
             numElements(ir.nodes[scaleIdx].shape) != O ||
             numElements(ir.nodes[biasIdx].shape) != O)
             continue;
+
+        // Fold now: uploading the constants (below) clears their bytes.
+        const float *mean = reinterpret_cast<const float *>(ir.nodes[meanIdx].constantBytes.data());
+        const float *var = reinterpret_cast<const float *>(ir.nodes[varIdx].constantBytes.data());
+        const float *scale = reinterpret_cast<const float *>(ir.nodes[scaleIdx].constantBytes.data());
+        const float *bias = reinterpret_cast<const float *>(ir.nodes[biasIdx].constantBytes.data());
+        std::vector<float> scaleFactor(O);
+        std::vector<float> foldedBias(O);
+        for (uint32_t o = 0; o < O; o++)
+        {
+            scaleFactor[o] = scale[o] / sqrtf(var[o] + bnNode.floatAttr0);
+            foldedBias[o] = bias[o] - mean[o] * scaleFactor[o];
+        }
+        CompiledNode &convCn = compiled->nodes[i];
+        convCn.fusedScaleBuffer = impl->device->createBuffer(O * sizeof(float), tensorBufferUsage(), scaleFactor.data());
+        convCn.fusedFoldedBiasBuffer = impl->device->createBuffer(O * sizeof(float), tensorBufferUsage(), foldedBias.data());
+        if (!convCn.fusedScaleBuffer || !convCn.fusedFoldedBiasBuffer)
+            throw std::runtime_error("campello_nn: GpuBackend: createBuffer (folded BN params) failed");
 
         compiled->nodes[i].fusedWithBatchNormRelu = true;
         compiled->nodes[i].fusedBatchNormIdx = bnIdx;
@@ -1202,6 +1278,143 @@ void *GpuBackend::compileGraph(GraphIR ir)
                 "are not supported in this round");
     }
 
+    // Consolidated-constant-buffer pre-pass: every Constant node used to get
+    // its own individual createBuffer() call -- for a real weight-heavy model
+    // (llama3.1_8b: ~292 separate weight tensors), that's a lot of small
+    // allocations, each with its own fixed per-buffer overhead/alignment
+    // padding, and a lot of distinct bind groups (see getOrCreateBindGroup()
+    // above) since a bind group is keyed by exact buffer identity. Packing
+    // multiple constants into a handful of larger buffers, each constant
+    // addressed by (buffer, offset) instead of owning a whole buffer,
+    // mirrors the fix already landed for the MPS backend (mps_backend.mm's
+    // uploadConstantBuffers()) -- see that function's doc comment for the
+    // maxBufferLength ceiling this same chunking logic guards against
+    // (packing everything into one single buffer isn't safe: a real model's
+    // total weight size can exceed a single MTLBuffer's allowed length, and
+    // createBuffer() silently returning null for an oversized request would
+    // otherwise crash on the following upload).
+    //
+    // Unlike MPS, GpuGeneric's bind groups already support an arbitrary
+    // (buffer, offset, size) triple per binding (see cgpu::BufferBinding),
+    // so there's no MPSGraph-style "some constants must stay individual
+    // because the consuming API can't take an offset" carve-out needed here
+    // -- except Conv2d (fused or not), whose input-resolution code paths
+    // below weren't updated to read a node's outputOffset/outputSize (only
+    // the paths the LLM decode graph actually exercises were: the generic
+    // per-node default case, Concat, and Reshape aliasing). Conv2d isn't in
+    // that graph's hot path at all (it's for vision models), so its
+    // constants simply keep today's already-correct individually-allocated
+    // behavior rather than risking an offset bug in an unexercised path.
+    {
+        std::vector<bool> mustStayIndividual(n, false);
+        for (size_t i = 0; i < n; i++)
+        {
+            if (ir.nodes[i].kind != OpKind::Conv2d)
+                continue;
+            for (size_t inputIdx : ir.nodes[i].inputs)
+            {
+                // A Reshape is an alias of its input, so look through it.
+                while (inputIdx < n && ir.nodes[inputIdx].kind == OpKind::Reshape)
+                    inputIdx = ir.nodes[inputIdx].inputs[0];
+                if (inputIdx < n)
+                    mustStayIndividual[inputIdx] = true;
+            }
+        }
+
+        // campello_gpu doesn't expose a portable "max single allocation size"
+        // query (Metal's MTLDevice.maxBufferLength has no equivalent in the
+        // Device interface), so unlike MPS's real-device-reported ceiling,
+        // this is a fixed conservative bound picked to be safe across Metal/
+        // Vulkan/DirectX targets rather than tuned to any one device.
+        constexpr uint64_t kMaxChunkBytes = 256ull * 1024 * 1024;
+        constexpr uint64_t kAlignment = 256; // conservative, cache-line-friendly offset alignment
+        auto alignUp = [](uint64_t v, uint64_t a) { return (v + a - 1) / a * a; };
+
+        struct PendingConstant
+        {
+            size_t nodeIdx;
+            uint64_t size;
+        };
+        std::vector<PendingConstant> pending;
+        for (size_t i = 0; i < n; i++)
+        {
+            const Node &node = ir.nodes[i];
+            if (node.kind != OpKind::Constant || node.constantBytes.empty() || mustStayIndividual[i])
+                continue;
+
+            // Cross-graph reuse: `node.name` doubles as GraphBuilder::constant()'s
+            // sharedKey for Constant nodes (see that method's doc comment). If a
+            // previous graph compiled against this same Context already uploaded a
+            // constant under this exact key, bind straight to it instead of
+            // uploading (and permanently retaining) a second copy -- this is how a
+            // batched-prefill graph shares llama's weights with the already-resident
+            // decode graph instead of doubling GPU weight memory.
+            if (!node.name.empty())
+            {
+                auto it = impl->sharedConstants.find(node.name);
+                if (it != impl->sharedConstants.end())
+                {
+                    const auto &entry = it->second;
+                    if (entry.size != node.constantBytes.size() || entry.dataType != node.dataType)
+                        throw std::runtime_error(
+                            "campello_nn: GpuBackend: Constant sharedKey '" + node.name +
+                            "' was previously bound with a different size/dataType -- refusing to "
+                            "silently reuse a mismatched buffer (sharedKey must be unique per distinct "
+                            "weight; see GraphBuilder::constant()'s doc comment)");
+                    CompiledNode &cn = compiled->nodes[i];
+                    cn.output = entry.buffer;
+                    cn.outputOffset = entry.offset;
+                    cn.outputSize = entry.size;
+                    ir.nodes[i].constantBytes.clear();
+                    ir.nodes[i].constantBytes.shrink_to_fit();
+                    continue;
+                }
+            }
+
+            pending.push_back({i, node.constantBytes.size()});
+        }
+
+        // Greedily pack constants into chunks no larger than kMaxChunkBytes
+        // each. A single constant bigger than that (e.g. lm_head/embed_tokens
+        // on a real LLM) gets a solo buffer sized to itself, same as before
+        // consolidation existed for it specifically.
+        size_t idx = 0;
+        while (idx < pending.size())
+        {
+            std::vector<std::pair<size_t, uint64_t>> chunkOffsets; // (nodeIdx, offset)
+            uint64_t chunkSize = 0;
+            while (idx < pending.size())
+            {
+                uint64_t candidateEnd = alignUp(chunkSize + pending[idx].size, kAlignment);
+                if (!chunkOffsets.empty() && candidateEnd > kMaxChunkBytes)
+                    break;
+                chunkOffsets.emplace_back(pending[idx].nodeIdx, chunkSize);
+                chunkSize = candidateEnd;
+                ++idx;
+            }
+
+            std::shared_ptr<cgpu::Buffer> buffer = impl->device->createBuffer(chunkSize, tensorBufferUsage());
+            if (!buffer)
+                throw std::runtime_error("campello_nn: GpuBackend: failed to allocate a " +
+                                          std::to_string(chunkSize) + "-byte consolidated constant buffer chunk");
+            for (auto &[nodeIdx, offset] : chunkOffsets)
+            {
+                Node &node = ir.nodes[nodeIdx];
+                if (!buffer->upload(offset, node.constantBytes.size(), (void *)node.constantBytes.data()))
+                    throw std::runtime_error("campello_nn: GpuBackend: failed to upload into consolidated "
+                                              "constant buffer chunk");
+                CompiledNode &cn = compiled->nodes[nodeIdx];
+                cn.output = buffer;
+                cn.outputOffset = offset;
+                cn.outputSize = node.constantBytes.size();
+                if (!node.name.empty())
+                    impl->sharedConstants[node.name] = {buffer, offset, cn.outputSize, node.dataType};
+                node.constantBytes.clear();
+                node.constantBytes.shrink_to_fit();
+            }
+        }
+    }
+
     for (size_t i = 0; i < n; i++)
     {
         // Mutable: the Constant case below clears node.constantBytes right
@@ -1223,6 +1436,12 @@ void *GpuBackend::compileGraph(GraphIR ir)
 
         case OpKind::Constant:
         {
+            // Already packed into a shared buffer by the consolidation
+            // pre-pass above (cn.output/outputOffset/outputSize set there,
+            // node.constantBytes already cleared) -- nothing left to do here.
+            if (cn.output)
+                continue;
+
             uint64_t size = (uint64_t)elementByteSize(node.dataType) * (uint64_t)numElements(node.shape);
             // campello_gpu's createBuffer(size=0) returns nullptr on at least the
             // Metal backend (newBuffer(0, ...) returns nil). Some imported models
@@ -1237,15 +1456,12 @@ void *GpuBackend::compileGraph(GraphIR ir)
                 : impl->device->createBuffer(allocSize, tensorBufferUsage(), (void *)node.constantBytes.data());
             if (!cn.output)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (constant) failed");
+            cn.outputOffset = 0;
+            cn.outputSize = size;
             // The bytes are now uploaded into cn.output and never read again --
             // dispatch()'s Constant case resolves straight to cn.output, not
-            // back through node.constantBytes (the one exception, the Conv2d+
-            // BatchNorm fusion folding below, only ever reads a *later*-index
-            // constant's bytes from an *earlier*-index node's own case, i.e.
-            // before this loop reaches and clears that later node, since a
-            // node's inputs always have smaller indices than any node that
-            // isn't itself an input -- constants a BatchNorm folds are built
-            // right before it, after the Conv2d they fuse into). Clearing here
+            // back through node.constantBytes (the Conv2d+BatchNorm fold reads
+            // them, but before any constant is uploaded). Clearing here
             // avoids every weight's raw bytes staying resident twice (once
             // here, once in the GPU buffer) for the compiled graph's whole
             // lifetime -- for llama3.1_8b's ~4.6GB of quantized weights that's
@@ -1457,6 +1673,33 @@ void *GpuBackend::compileGraph(GraphIR ir)
             cn.output = impl->device->createBuffer(outElems * elementByteSize(node.dataType), tensorBufferUsage());
             if (!cn.output)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (gqaMatMul output) failed");
+#if defined(__APPLE__)
+            // gqa_matmul.metal uses one threadgroup per output element, with
+            // `reductionWidth` lanes cooperatively reducing over k via an
+            // explicit threadgroup-memory tree (see that file's doc comment
+            // for why not simd_sum()) -- unlike the old (and still current,
+            // on other platforms below) per-thread-column kernel, this value
+            // must be *exactly* the pipeline's real threadExecutionWidth
+            // (never clamped/adjusted), since campello_gpu's
+            // dispatchWorkgroups() always spawns exactly that many threads
+            // per threadgroup internally (see ComputePassEncoder::
+            // dispatchWorkgroups()) and the reduction only combines however
+            // many lanes actually ran.
+            // Metal-only for now: gqa_matmul.comp (Vulkan)/.hlsl (DirectX,
+            // itself not wired up yet — see shaderBytesFor()'s _WIN32 branch)
+            // still implement the original per-thread-column algorithm, so
+            // this dispatch shape would silently misbehave there.
+            uint32_t reductionWidth = res.pipeline->getWorkgroupSize().x;
+            if (reductionWidth < 1)
+                throw std::runtime_error("campello_nn: GpuBackend: gqaMatMul() pipeline reports "
+                                          "threadExecutionWidth() < 1");
+            ParamsGqaMatMul p{(uint32_t)m, (uint32_t)k, (uint32_t)outN, (uint32_t)batchA,
+                              (uint32_t)groupSize, transposeB ? 1u : 0u, reductionWidth, 0};
+            cn.paramsBuffer = impl->device->createBuffer(sizeof(p), cgpu::BufferUsage::uniform, &p);
+            if (!cn.paramsBuffer)
+                throw std::runtime_error("campello_nn: GpuBackend: createBuffer (gqaMatMul params) failed");
+            cn.dispatchX = outN;
+#else
             uint32_t tileWidth = res.pipeline->getWorkgroupSize().x;
             if (tileWidth < 1)
                 tileWidth = 1;
@@ -1469,6 +1712,7 @@ void *GpuBackend::compileGraph(GraphIR ir)
             if (!cn.paramsBuffer)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (gqaMatMul params) failed");
             cn.dispatchX = (outN + tileWidth - 1) / tileWidth;
+#endif
             cn.dispatchY = m;
             cn.dispatchZ = batchA;
             continue;
@@ -1499,20 +1743,29 @@ void *GpuBackend::compileGraph(GraphIR ir)
             cn.output = impl->device->createBuffer(outElems * elementByteSize(node.dataType), tensorBufferUsage());
             if (!cn.output)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (ggmlQuantizedMatmul output) failed");
-            uint32_t tileWidth = res.pipeline->getWorkgroupSize().x;
-            if (tileWidth < 1)
-                tileWidth = 1;
-            constexpr uint32_t kMaxTileWidth = 64;
-            if (tileWidth > kMaxTileWidth)
-                tileWidth = kMaxTileWidth;
+            // ggml_quantized_matmul.metal uses one threadgroup per output
+            // element (dispatchX = outFeatures, not ceil(outFeatures/width)),
+            // with `reductionWidth` lanes cooperatively reducing over k via
+            // an explicit threadgroup-memory tree (see that file's doc
+            // comment for why not simd_sum()) -- this value must be *exactly*
+            // the pipeline's real threadExecutionWidth (never clamped/
+            // adjusted), for the same reason as gqaMatMul() above. This op is
+            // Metal-only already (shaderBytesFor() throws for it on every
+            // other platform), so there's no other-platform kernel to keep in
+            // sync here.
+            uint32_t reductionWidth = res.pipeline->getWorkgroupSize().x;
+            if (reductionWidth < 1)
+                throw std::runtime_error("campello_nn: GpuBackend: ggmlQuantizedMatmul() pipeline reports "
+                                          "threadExecutionWidth() < 1");
             ParamsGgmlQuantizedMatmul p{(uint32_t)rows, (uint32_t)inFeatures, (uint32_t)outFeatures,
-                                        (uint32_t)node.axis, tileWidth, 0, 0, 0};
+                                        (uint32_t)node.axis, reductionWidth, 0, 0, 0};
             cn.paramsBuffer = impl->device->createBuffer(sizeof(p), cgpu::BufferUsage::uniform, &p);
             if (!cn.paramsBuffer)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (ggmlQuantizedMatmul params) failed");
-            cn.dispatchX = (outFeatures + tileWidth - 1) / tileWidth;
+            cn.dispatchX = outFeatures;
             cn.dispatchY = rows;
             cn.dispatchZ = 1;
+            cn.ggmlQuantizedMatmulInFeatures = (uint64_t)inFeatures;
             continue;
         }
 
@@ -1789,35 +2042,10 @@ void *GpuBackend::compileGraph(GraphIR ir)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (conv2d output) failed");
 
             // Fuse Conv2d + BatchNorm + ReLU into a single dispatch when the pattern
-            // was detected above. Fold the BN affine transform into scale_factor and
-            // folded_bias buffers consumed by the conv_fused_bn shader.
+            // was detected above.
             if (cn.fusedWithBatchNormRelu)
             {
-                const Node &bnNode = ir.nodes[cn.fusedBatchNormIdx];
-                size_t meanIdx = bnNode.inputs[1];
-                size_t varIdx = bnNode.inputs[2];
-                size_t scaleIdx = bnNode.inputs[3];
-                size_t biasIdx = bnNode.inputs[4];
-                float eps = bnNode.floatAttr0;
-
-                const float *mean = reinterpret_cast<const float *>(ir.nodes[meanIdx].constantBytes.data());
-                const float *var = reinterpret_cast<const float *>(ir.nodes[varIdx].constantBytes.data());
-                const float *scale = reinterpret_cast<const float *>(ir.nodes[scaleIdx].constantBytes.data());
-                const float *bias = reinterpret_cast<const float *>(ir.nodes[biasIdx].constantBytes.data());
-
-                std::vector<float> scaleFactor(O);
-                std::vector<float> foldedBias(O);
-                for (uint32_t o = 0; o < O; o++)
-                {
-                    scaleFactor[o] = scale[o] / sqrtf(var[o] + eps);
-                    foldedBias[o] = bias[o] - mean[o] * scaleFactor[o];
-                }
-
-                cn.fusedScaleBuffer = impl->device->createBuffer(O * sizeof(float), tensorBufferUsage(), scaleFactor.data());
-                cn.fusedFoldedBiasBuffer = impl->device->createBuffer(O * sizeof(float), tensorBufferUsage(), foldedBias.data());
-                if (!cn.fusedScaleBuffer || !cn.fusedFoldedBiasBuffer)
-                    throw std::runtime_error("campello_nn: GpuBackend: createBuffer (folded BN params) failed");
-
+                // The folded buffers were made when the pattern was detected.
                 auto &fusedBnRes = impl->resourcesForInternal(GpuInternalOp::ConvFusedBn, node.dataType);
                 uint32_t tileWidth = fusedBnRes.pipeline->getWorkgroupSize().x;
                 if (tileWidth < 1)
@@ -1858,6 +2086,8 @@ void *GpuBackend::compileGraph(GraphIR ir)
                     if (biasNode.kind == OpKind::Constant)
                     {
                         cn.fusedBiasBuffer = compiled->nodes[biasIdx].output;
+                        cn.fusedBiasOffset = compiled->nodes[biasIdx].outputOffset;
+                        cn.fusedBiasSize = compiled->nodes[biasIdx].outputSize;
                         break;
                     }
                     if (biasNode.kind == OpKind::Reshape && !biasNode.inputs.empty())
@@ -2164,6 +2394,16 @@ void *GpuBackend::dispatch(
     auto g = (CompiledGraph *)compiledGraph;
     size_t n = g->ir.nodes.size();
     std::vector<std::shared_ptr<cgpu::Buffer>> resolved(n);
+    // Parallel to `resolved`: byte offset/size of this node's data *within*
+    // resolved[i] -- 0/(resolved[i]->getLength()) for everything except a
+    // Constant packed into a shared multi-constant buffer by compileGraph()'s
+    // consolidation pass (see CompiledNode::outputOffset's doc comment), or a
+    // Reshape aliasing such a constant. Kept as parallel arrays (not folded
+    // into `resolved`'s element type) so every existing `resolved[i]` read
+    // that doesn't care about offsets (the large majority -- non-constant
+    // intermediate buffers are never consolidated) needn't change at all.
+    std::vector<uint64_t> resolvedOffset(n, 0);
+    std::vector<uint64_t> resolvedSize(n, 0);
 
     auto encoder = impl->device->createCommandEncoder();
     auto pass = encoder->beginComputePass();
@@ -2191,8 +2431,45 @@ void *GpuBackend::dispatch(
         return bg;
     };
 
+    // A whole real-model decode graph (e.g. llama3.1_8b's 32 layers) previously
+    // encoded every node into ONE command buffer -- non-preemptible, and on
+    // this project's slower/loaded hardware, sometimes long enough to trip
+    // macOS's IOAccelerator GPU watchdog (kIOAccelCommandBufferCallbackError
+    // Timeout), which silently fails the whole dispatch (see
+    // Fence::didFail()'s doc comment and the GpuGeneric silent-GPU-failure
+    // investigation). Splitting into fixed-size chunks, each submitted and
+    // waited on before the next is encoded, bounds each individual command
+    // buffer's GPU time regardless of total graph size, at the cost of losing
+    // any cross-chunk command-buffer-level overlap (there wasn't any before
+    // either -- the whole dispatch was already fully synchronous end to end).
+    // Picked empirically: ~2000 nodes for a real 32-layer decode graph took
+    // ~30-37s end to end on a clean run vs. an ~80-90s observed watchdog
+    // trigger point, so 300 nodes/chunk (~6-7 chunks) keeps each chunk's GPU
+    // time to a small fraction of that margin.
+    constexpr size_t kNodesPerCommandBufferChunk = 300;
+    auto flushChunk = [&]() {
+        pass->end();
+        auto cmdBuffer = encoder->finish();
+        auto chunkFence = impl->device->createFence();
+        impl->device->submit(cmdBuffer, chunkFence);
+        chunkFence->wait();
+        if (chunkFence->didFail())
+        {
+            throw std::runtime_error("campello_nn: GpuBackend::dispatch(): GPU command buffer failed -- "
+                                      "output tensors do not reflect this dispatch. Reason: " +
+                                      chunkFence->failureReason());
+        }
+        encoder = impl->device->createCommandEncoder();
+        pass = encoder->beginComputePass();
+    };
+
     for (size_t i = 0; i < n; i++)
     {
+        if (i > 0 && i % kNodesPerCommandBufferChunk == 0)
+        {
+            flushChunk();
+        }
+
         const Node &node = g->ir.nodes[i];
         CompiledNode &cn = g->nodes[i];
 
@@ -2207,11 +2484,15 @@ void *GpuBackend::dispatch(
             if (it == inputs.end())
                 throw std::runtime_error("campello_nn: GpuBackend: dispatch() missing input tensor '" + node.name + "'");
             resolved[i] = ((GpuTensor *)it->second)->buffer;
+            resolvedOffset[i] = 0;
+            resolvedSize[i] = resolved[i]->getLength();
             continue;
         }
         if (node.kind == OpKind::Constant)
         {
             resolved[i] = cn.output;
+            resolvedOffset[i] = cn.outputOffset;
+            resolvedSize[i] = cn.outputSize;
             continue;
         }
         if (node.kind == OpKind::Reshape)
@@ -2222,6 +2503,8 @@ void *GpuBackend::dispatch(
             // resolveBuffer(), which resolves lazily and so does need to
             // walk Reshape-of-Reshape chains itself).
             resolved[i] = resolved[node.inputs[0]];
+            resolvedOffset[i] = resolvedOffset[node.inputs[0]];
+            resolvedSize[i] = resolvedSize[node.inputs[0]];
             continue;
         }
         if (node.kind == OpKind::Concat)
@@ -2235,9 +2518,15 @@ void *GpuBackend::dispatch(
             for (auto &piece : cn.concatPieces)
             {
                 auto &buf = resolved[piece.inputIdx];
+                // resolvedSize's default of 0 means "not a consolidated
+                // Constant/Input/Reshape-of-one -- use the whole buffer",
+                // since only compileGraph()'s consolidation pass ever
+                // produces a non-zero-but-partial size (see resolvedSize's
+                // doc comment above); 0 is never a valid real buffer size.
+                uint64_t pieceSize = resolvedSize[piece.inputIdx] ? resolvedSize[piece.inputIdx] : buf->getLength();
                 cgpu::BindGroupDescriptor bgDesc;
                 bgDesc.layout = res.bindGroupLayout;
-                bgDesc.entries.push_back({0, cgpu::BufferBinding{buf, 0, buf->getLength()}});
+                bgDesc.entries.push_back({0, cgpu::BufferBinding{buf, resolvedOffset[piece.inputIdx], pieceSize}});
                 bgDesc.entries.push_back({1, cgpu::BufferBinding{cn.output, 0, cn.output->getLength()}});
                 bgDesc.entries.push_back(
                     {2, cgpu::BufferBinding{piece.paramsBuffer, 0, piece.paramsBuffer->getLength()}});
@@ -2245,6 +2534,116 @@ void *GpuBackend::dispatch(
                 pass->setBindGroup(0, bindGroup, {}, 0, 0);
                 pass->dispatchWorkgroups(piece.dispatchX, 1, 1);
             }
+            resolved[i] = cn.output;
+            continue;
+        }
+
+        if (node.kind == OpKind::GgmlQuantizedMatmul)
+        {
+            // A single dispatch here does rows*outFeatures*inFeatures MACs in one
+            // non-preemptible command buffer. That's fine for decode (rows==1,
+            // e.g. one token's worth of gate_proj: 1*14336*4096 ~= 58.7M MACs,
+            // comfortably fast) but a real problem for batched prefill (rows ==
+            // chunkCapacity, e.g. 255): measured directly on llama3.1_8b's real
+            // gate/up-proj (rows=255, outFeatures=14336, inFeatures=4096, ~=15.0B
+            // MACs) taking 6.2s and tripping macOS's IOAccelerator GPU watchdog
+            // (kIOAccelCommandBufferCallbackErrorTimeout) -- confirmed via
+            // temporary per-node timing instrumentation that this is a SINGLE
+            // node's own dispatch exceeding the timeout, not an accumulation
+            // across many nodes (kNodesPerCommandBufferChunk down to 1 still
+            // failed). The smaller [rows=255,outFeatures=4096]
+            // (~=4.3B MACs) succeeded at 1.8s, so the real per-command-buffer
+            // ceiling on this hardware sits somewhere between those two points.
+            //
+            // Fix: split the `rows` dimension into chunks bounded by total MACs
+            // (not just row count -- inFeatures/outFeatures both vary per layer,
+            // e.g. down_proj has inFeatures=14336, so a row-count-only budget
+            // would be wrong for it), each chunk its own command buffer via
+            // flushChunk(). No shader changes needed: activation/output are
+            // addressed via a buffer *offset* into the same underlying buffers
+            // (row-major, contiguous row stride), so the shader's `row =
+            // groupId.y` index (relative to whatever sub-range is bound) is
+            // already correct as-is -- see ggml_quantized_matmul.metal's
+            // computeMain(). `params.rows` (used only for a `row >= params.rows`
+            // bounds check) stays the node's *total* row count across every
+            // chunk, which remains a valid (if conservatively large) bound for
+            // any smaller chunk's actual dispatchY, so one shared paramsBuffer
+            // works for every chunk -- no per-chunk params allocation needed.
+            //
+            // Budget tuning: each `flushChunk()` is a fully synchronous submit+
+            // wait round trip with zero cross-chunk overlap, so a too-small
+            // budget trades the crash for a *severe* real-model slowdown --
+            // measured directly: llama3.1_8b's real batched prefill completed
+            // (no timeout) at 3B, but took 879s, ~4.25x slower than the naive
+            // one-token-at-a-time sequential fallback it was supposed to beat
+            // (207s), almost certainly dominated by per-flush overhead across
+            // the ~650+ chunks that budget produces for a 32-layer graph.
+            // Tried raising to 6B to cut chunk count -- **reintroduced the
+            // exact timeout on the real model** (confirmed directly, not
+            // inferred), despite 6B still being well under the two isolated
+            // synthetic data points that originally bracketed the failure
+            // (4.3B-MAC dispatch succeeded at 1835ms, 15.0B-MAC failed at
+            // 6195ms) -- the real watchdog threshold on a full 32-layer
+            // dispatch pattern is evidently tighter than those two isolated
+            // single-node measurements implied (plausibly due to cumulative
+            // GPU/driver state across a long dispatch sequence, or contention
+            // with whatever else this integrated GPU is doing, e.g. driving
+            // the display). Reverted to the only value CONFIRMED safe against
+            // the real end-to-end model (not just isolated synthetic shapes).
+            // The 879s performance problem is real and still open -- fixing it
+            // needs a different approach than "raise this constant" (e.g.
+            // reducing per-flush overhead itself, or an async/overlapped
+            // submission scheme), not attempted this session -- see
+            // campello_gpugeneric_batched_prefill_gpu_timeout session notes.
+            constexpr uint64_t kMaxGgmlQuantizedMatmulMacsPerDispatch = 3'000'000'000ull;
+
+            OpResources &res = impl->resourcesFor(OpKind::GgmlQuantizedMatmul, cn.dataType);
+            uint64_t outFeatures = cn.dispatchX;
+            uint64_t totalRows = cn.dispatchY;
+            uint64_t inFeatures = cn.ggmlQuantizedMatmulInFeatures;
+
+            auto &actBuf = resolved[node.inputs[0]];
+            uint64_t actBaseOffset = resolvedOffset[node.inputs[0]];
+            auto &weightBuf = resolved[node.inputs[1]];
+            uint64_t weightOffset = resolvedOffset[node.inputs[1]];
+            uint64_t weightSize = resolvedSize[node.inputs[1]] ? resolvedSize[node.inputs[1]] : weightBuf->getLength();
+
+            uint64_t macsPerRow = std::max<uint64_t>(1, inFeatures * outFeatures);
+            uint64_t chunkRows = std::max<uint64_t>(1, kMaxGgmlQuantizedMatmulMacsPerDispatch / macsPerRow);
+
+            pass->setPipeline(res.pipeline);
+            for (uint64_t rowStart = 0; rowStart < totalRows; rowStart += chunkRows)
+            {
+                uint64_t rowsThisChunk = std::min(chunkRows, totalRows - rowStart);
+
+                cgpu::BindGroupDescriptor bgDesc;
+                bgDesc.layout = res.bindGroupLayout;
+                uint64_t actChunkOffset = actBaseOffset + rowStart * inFeatures * sizeof(float);
+                uint64_t actChunkSize = rowsThisChunk * inFeatures * sizeof(float);
+                bgDesc.entries.push_back({0, cgpu::BufferBinding{actBuf, actChunkOffset, actChunkSize}});
+                bgDesc.entries.push_back({1, cgpu::BufferBinding{weightBuf, weightOffset, weightSize}});
+                uint64_t outChunkOffset = rowStart * outFeatures * sizeof(float);
+                uint64_t outChunkSize = rowsThisChunk * outFeatures * sizeof(float);
+                bgDesc.entries.push_back({2, cgpu::BufferBinding{cn.output, outChunkOffset, outChunkSize}});
+                bgDesc.entries.push_back(
+                    {3, cgpu::BufferBinding{cn.paramsBuffer, 0, cn.paramsBuffer->getLength()}});
+
+                auto bindGroup = getOrCreateBindGroup(bgDesc);
+                pass->setBindGroup(0, bindGroup, {}, 0, 0);
+                pass->dispatchWorkgroups(outFeatures, rowsThisChunk, 1);
+
+                // Flush between chunks (not after the last one -- the normal
+                // end-of-loop/kNodesPerCommandBufferChunk machinery handles
+                // that) so no single command buffer's GPU time can approach
+                // the watchdog threshold regardless of how large a batched
+                // prefill's chunkCapacity is.
+                if (rowStart + rowsThisChunk < totalRows)
+                {
+                    flushChunk();
+                    pass->setPipeline(res.pipeline);
+                }
+            }
+
             resolved[i] = cn.output;
             continue;
         }
@@ -2295,7 +2694,7 @@ void *GpuBackend::dispatch(
             bgDesc.layout = fusedRes.bindGroupLayout;
             bgDesc.entries.push_back({0, cgpu::BufferBinding{inputBuf, 0, inputBuf->getLength()}});
             bgDesc.entries.push_back({1, cgpu::BufferBinding{weightBuf, 0, weightBuf->getLength()}});
-            bgDesc.entries.push_back({2, cgpu::BufferBinding{biasBuf, 0, biasBuf->getLength()}});
+            bgDesc.entries.push_back({2, cgpu::BufferBinding{biasBuf, cn.fusedBiasOffset, cn.fusedBiasSize}});
             bgDesc.entries.push_back({3, cgpu::BufferBinding{cn.output, 0, cn.output->getLength()}});
             bgDesc.entries.push_back({4, cgpu::BufferBinding{cn.paramsBuffer, 0, cn.paramsBuffer->getLength()}});
             auto bindGroup = getOrCreateBindGroup(bgDesc);
@@ -2355,7 +2754,8 @@ void *GpuBackend::dispatch(
         for (size_t inputIdx : node.inputs)
         {
             auto &buf = resolved[inputIdx];
-            bgDesc.entries.push_back({binding++, cgpu::BufferBinding{buf, 0, buf->getLength()}});
+            uint64_t inputSize = resolvedSize[inputIdx] ? resolvedSize[inputIdx] : buf->getLength();
+            bgDesc.entries.push_back({binding++, cgpu::BufferBinding{buf, resolvedOffset[inputIdx], inputSize}});
         }
         bgDesc.entries.push_back({binding++, cgpu::BufferBinding{cn.output, 0, cn.output->getLength()}});
         bgDesc.entries.push_back({binding++, cgpu::BufferBinding{cn.paramsBuffer, 0, cn.paramsBuffer->getLength()}});
@@ -2377,7 +2777,7 @@ void *GpuBackend::dispatch(
         if (it == outputs.end())
             continue;
         auto dst = (GpuTensor *)it->second;
-        encoder->copyBufferToBuffer(resolved[nodeIdx], 0, dst->buffer, 0, dst->byteSize);
+        encoder->copyBufferToBuffer(resolved[nodeIdx], resolvedOffset[nodeIdx], dst->buffer, 0, dst->byteSize);
     }
 
     auto cmdBuffer = encoder->finish();
@@ -2389,6 +2789,23 @@ void *GpuBackend::dispatch(
     auto fence = impl->device->createFence();
     impl->device->submit(cmdBuffer, fence);
     fence->wait();
+    // wait() returning is not by itself proof the dispatch succeeded: the GPU
+    // driver invokes the completion callback on failure (timeout, page fault,
+    // device removed, ...) exactly as on success, so a failed submission still
+    // signals its fence -- see campello_gpu's Fence::didFail() doc comment.
+    // Without this check, a failed dispatch would silently hand back whatever
+    // was already sitting in the destination buffers (e.g. a prior step's
+    // output), which is indistinguishable from a real result to the caller.
+    // Confirmed as the root cause of an intermittent wrong-token bug on real
+    // multi-layer decode graphs (see campello_llm's memory-parity/GpuGeneric
+    // investigation): identical dispatches occasionally produced different
+    // logits run to run, always resolving to a prior step's stale output.
+    if (fence->didFail())
+    {
+        throw std::runtime_error("campello_nn: GpuBackend::dispatch(): GPU command buffer failed -- "
+                                  "output tensors do not reflect this dispatch. Reason: " +
+                                  fence->failureReason());
+    }
 
     return new GpuFence();
 }
@@ -2406,4 +2823,9 @@ bool GpuBackend::isFenceSignaled(void *fenceNative)
 void GpuBackend::destroyFence(void *fenceNative)
 {
     delete (GpuFence *)fenceNative;
+}
+
+uint32_t GpuBackend::debugResourceCount()
+{
+    return impl->device->getResourceCounters().bufferCount;
 }

@@ -7,21 +7,29 @@
 
 using namespace systems::leal::campello_nn;
 
-// Deserializes the IR twice — once here (for the input/output descriptor maps)
-// and once inside GraphBuilder::deserialize() (for compilation). Cache loading
-// isn't a hot path, so the simpler two-pass version is preferred over plumbing
-// the already-deserialized GraphIR through a public-header-safe API.
+// Scans the serialized buffer twice — once here (a lightweight header-only
+// pass for the input/output descriptor maps, via deserializeGraphIRHeader(),
+// which never allocates/copies any node's constantBytes) and once inside
+// GraphBuilder::deserialize() (the real, full parse for compilation, which
+// does materialize constantBytes since that's the actual weight data the
+// compiled graph needs). Previously this first pass called the *full*
+// deserializeGraphIR() just to read node kind/name/dataType/shape off of
+// it — for an LLM-sized graph, that meant briefly holding two complete extra
+// copies of every weight tensor's bytes (this wasted one, plus the
+// heap-allocated `bytes` buffer passed in from loadGraphFromFile() below)
+// purely to compute the two maps below, none of which touch weight bytes at
+// all. See ir_serialization.hpp's GraphIRNodeHeader for what's actually read.
 GraphCacheResult systems::leal::campello_nn::loadGraphFromMemory(std::shared_ptr<Context> context, const uint8_t *data, size_t size)
 {
-    GraphIR ir = deserializeGraphIR(data, size);
+    GraphIRHeader header = deserializeGraphIRHeader(data, size);
 
     GraphCacheResult result;
-    for (const Node &node : ir.nodes)
+    for (const GraphIRNodeHeader &node : header.nodes)
         if (node.kind == OpKind::Input)
             result.inputs[node.name] = TensorDescriptor{node.dataType, node.shape, false, true};
-    for (const auto &[name, nodeIndex] : ir.outputs)
+    for (const auto &[name, nodeIndex] : header.outputs)
     {
-        const Node &node = ir.nodes[nodeIndex];
+        const GraphIRNodeHeader &node = header.nodes[nodeIndex];
         result.outputs[name] = TensorDescriptor{node.dataType, node.shape, true, false};
     }
 
