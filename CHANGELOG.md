@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - CPU: `dispatch()` with a data type that an op can't compute, or without one of the inputs, left the threads
   waiting after it threw. Both are checked before they start now.
+- CPU: on ARM, a thread could go on to the next op without seeing all that the others had written in the last one.
 
 ## [0.6.1] - 2027-01-01
 

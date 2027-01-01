@@ -372,6 +372,36 @@ TEST(CpuThreading, TransposeAndSliceLarge)
     }
 }
 
+// Each op reads what the other threads have just written. The input changes every time, so
+// that a value left from the time before is wrong.
+TEST(CpuThreading, EachOpSeesTheLastOne)
+{
+    const int64_t size = 300;
+    const int pairs = 20;
+    auto context = makeCpuContext();
+    cnn::GraphBuilder builder(context);
+    const float one = 1.0f;
+    auto step = builder.constant({cnn::DataType::Float32, {1}, false, false}, &one, sizeof(one));
+    auto value = builder.input("x", {cnn::DataType::Float32, {size, size}});
+    for (int i = 0; i < 2 * pairs; i++)
+        value = builder.add(builder.transpose(value, {1, 0}), step);
+    auto graph = builder.build({{"out", value}});
+
+    auto input = context->createTensor({cnn::DataType::Float32, {size, size}, false, true});
+    auto output = context->createTensor({cnn::DataType::Float32, {size, size}, true, false});
+    std::vector<float> x(size * size), result(size * size);
+    for (int round = 0; round < 50; round++)
+    {
+        for (size_t i = 0; i < x.size(); i++)
+            x[i] = (float)(i + 1000 * round);
+        input->write(x.data(), x.size() * sizeof(float));
+        context->dispatch(*graph, {{"x", input}}, {{"out", output}})->wait();
+        output->read(result.data(), result.size() * sizeof(float));
+        for (size_t i = 0; i < x.size(); i++)
+            ASSERT_EQ(result[i], x[i] + 2 * pairs) << "at " << i << ", round " << round;
+    }
+}
+
 // What can't be computed throws in the caller's thread, and the next graph still works.
 TEST(CpuThreading, ErrorsReachTheCaller)
 {

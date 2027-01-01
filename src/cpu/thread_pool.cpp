@@ -125,6 +125,9 @@ namespace
         }
         while (b.nPassed.load(std::memory_order_relaxed) == snapshot)
             cpuRelax();
+        // What the other threads wrote before they arrived must be visible from here on:
+        // the relaxed loads above don't ensure it, and ARM does reorder them.
+        std::atomic_thread_fence(std::memory_order_acquire);
     }
 
     // Guards against the deadlock class thread_pool.hpp's parallelFor() doc
