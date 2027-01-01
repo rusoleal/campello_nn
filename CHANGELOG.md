@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- CPU: models with float weights run several times faster, with the same results bit for bit. `matmul` and
+  `gemm` work on blocks that fit in the cache, `slice` doesn't allocate memory for each element any more, and
+  almost every op uses all the threads rather than one. On a 6-core Intel Mac, a LeWorldModel rollout went from
+  13.4 s to about 0.5 s.
+
+### Fixed
+- CPU: `dispatch()` with a data type that an op can't compute, or without one of the inputs, left the threads
+  waiting after it threw. Both are checked before they start now.
+
 ## [0.6.1] - 2027-01-01
 
 ### Added

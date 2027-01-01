@@ -188,6 +188,14 @@ void *CpuBackend::dispatch(
     size_t n = g->ir.nodes.size();
     std::vector<CpuValue> &values = g->nodeValues;
 
+    // Before the threads start, so that the caller can catch what this throws.
+    for (const Node &node : g->ir.nodes)
+    {
+        requireSupportedType(node);
+        if (node.kind == OpKind::Input && inputs.find(node.name) == inputs.end())
+            throw std::runtime_error("campello_nn: dispatch() missing input tensor '" + node.name + "'");
+    }
+
     // One dispatch event for the whole graph (matches ggml/llama.cpp's actual
     // threading model -- see thread_pool.hpp's runGraph() doc comment):
     // every available thread (the calling thread as ith==0, plus every pool
@@ -206,10 +214,7 @@ void *CpuBackend::dispatch(
             {
                 if (node.kind == OpKind::Input)
                 {
-                    auto it = inputs.find(node.name);
-                    if (it == inputs.end())
-                        throw std::runtime_error("campello_nn: dispatch() missing input tensor '" + node.name + "'");
-                    auto t = (CpuTensor *)it->second;
+                    auto t = (CpuTensor *)inputs.at(node.name);
                     decodeIntoValue(t->bytes, node.dataType, values[i]);
                     values[i].shape = node.shape;
                 }
