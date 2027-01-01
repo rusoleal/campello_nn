@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
 ### Changed
 - CPU: models with float weights run several times faster, with the same results bit for bit. `matmul` and
   `gemm` work on blocks that fit in the cache, `slice` doesn't allocate memory for each element any more, and
