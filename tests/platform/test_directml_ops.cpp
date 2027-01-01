@@ -251,6 +251,38 @@ TEST(DirectMlOps, LayerNorm)
         EXPECT_NEAR(result[i], (xv[i] - mean) * invStd, 1e-3f);
 }
 
+TEST(DirectMlOps, RmsNorm)
+{
+    auto context = makeGpuContext();
+    cnn::GraphBuilder builder(context);
+    auto x = builder.input("x", {cnn::DataType::Float32, {2, 2, 3}});
+    auto scale = builder.input("scale", {cnn::DataType::Float32, {3}});
+    auto graph = builder.build({{"out", builder.rmsNorm(x, scale, 0.5f)}});
+
+    auto tx = context->createTensor({cnn::DataType::Float32, {2, 2, 3}, false, true});
+    auto tscale = context->createTensor({cnn::DataType::Float32, {3}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float32, {2, 2, 3}, true, false});
+
+    // Rows with a mean other than zero, of different sizes, and one of zeros; an eps that shows.
+    float xv[12] = {1, 2, 3, -4, 5, 60, 0, 0, 0, 0.1f, -0.2f, 0.3f};
+    float scaleV[3] = {1, 2, -0.5f};
+    tx->write(xv, sizeof(xv));
+    tscale->write(scaleV, sizeof(scaleV));
+
+    auto fence = context->dispatch(*graph, {{"x", tx}, {"scale", tscale}}, {{"out", tout}});
+    fence->wait();
+
+    float result[12];
+    tout->read(result, sizeof(result));
+    for (int row = 0; row < 4; row++)
+    {
+        const float *r = xv + row * 3;
+        float invRms = 1.0f / std::sqrt((r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) / 3.0f + 0.5f);
+        for (int i = 0; i < 3; i++)
+            EXPECT_NEAR(result[row * 3 + i], r[i] * invRms * scaleV[i], 1e-5f) << "row " << row << ", " << i;
+    }
+}
+
 TEST(DirectMlOps, BatchNorm)
 {
     auto context = makeGpuContext();

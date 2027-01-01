@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- DirectML: `rmsNorm`, which LLaMA-style models need. GGML-quantized weights still don't work there.
+
 ### Fixed
 - Release builds for Windows on ARM: MSVC crashed on the decoding of Q6_K weights.
 - CI runs the tests on Windows; until now, it only built them.

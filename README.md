@@ -20,7 +20,7 @@ Each module is designed to work standalone, but integrates seamlessly into the e
 |----------|---------|--------|
 | All | CPU reference backend (Float32, Float16, Int8 quantization) | Implemented |
 | macOS / iOS | MPSGraph | Implemented (`DeviceType::Gpu`/`Npu`/`Default`) |
-| Windows | DirectML | Not started |
+| Windows | DirectML | Implemented (`DeviceType::Gpu`/`Npu`/`Default`) |
 | Linux | oneDNN / Vulkan compute | Not started |
 | Android | NNAPI successor / vendor delegate, fallback XNNPACK | Not started |
 | Web | passthrough to native browser WebNN | Not started |

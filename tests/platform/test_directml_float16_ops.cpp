@@ -151,3 +151,38 @@ TEST(DirectMlFloat16Ops, LayerNorm)
     for (int i = 0; i < 4; i++)
         EXPECT_NEAR(resultF[i], (xv[i] - mean) * invStd, 5e-2f);
 }
+
+TEST(DirectMlFloat16Ops, RmsNorm)
+{
+    auto context = makeGpuContext();
+    cnn::GraphBuilder builder(context);
+    auto x = builder.input("x", {cnn::DataType::Float16, {3, 3}});
+    auto scale = builder.input("scale", {cnn::DataType::Float16, {3}});
+    auto graph = builder.build({{"out", builder.rmsNorm(x, scale, 1e-12f)}});
+
+    auto tx = context->createTensor({cnn::DataType::Float16, {3, 3}, false, true});
+    auto tscale = context->createTensor({cnn::DataType::Float16, {3}, false, true});
+    auto tout = context->createTensor({cnn::DataType::Float16, {3, 3}, true, false});
+
+    // The second row's squares overflow a half; so does eps^-0.5, for the row of zeros.
+    std::vector<float> xv = {1, 2, 3, 1000, -2000, 30000, 0, 0, 0};
+    std::vector<float> scaleV = {1, 2, -0.5f};
+    auto xh = toHalf(xv);
+    auto scaleH = toHalf(scaleV);
+    tx->write(xh.data(), xh.size() * sizeof(uint16_t));
+    tscale->write(scaleH.data(), scaleH.size() * sizeof(uint16_t));
+
+    auto fence = context->dispatch(*graph, {{"x", tx}, {"scale", tscale}}, {{"out", tout}});
+    fence->wait();
+
+    std::vector<uint16_t> result(9);
+    tout->read(result.data(), result.size() * sizeof(uint16_t));
+    auto resultF = fromHalf(result);
+    for (int row = 0; row < 3; row++)
+    {
+        const float *r = xv.data() + row * 3;
+        float invRms = 1.0f / std::sqrt((r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) / 3.0f + 1e-12f);
+        for (int i = 0; i < 3; i++)
+            EXPECT_NEAR(resultF[row * 3 + i], r[i] * invRms * scaleV[i], 2e-3f) << "row " << row << ", " << i;
+    }
+}

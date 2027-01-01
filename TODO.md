@@ -1288,12 +1288,9 @@ entirely and go through `campello_nn`'s own importer (Phase 4) instead.
 LLaMA/GPT-style decoder blocks need two pieces the original transformer-block op set didn't have:
 - [x] `GraphBuilder::rmsNorm(x, scale, eps)` — new `OpKind::RmsNorm` (`layerNorm` minus
       mean-centering/bias: `out = x * rsqrt(mean(x^2)+eps) * scale`). CPU + MPSGraph implemented
-      and tested on real GPU hardware (`CpuOps.RmsNorm`/`MpsOps.RmsNorm`). **DirectML
-      intentionally not implemented yet** — falls through to that backend's existing
-      `"unhandled OpKind"` default-throw rather than guessing; `DML_MEAN_VARIANCE_NORMALIZATION1_
-      OPERATOR_DESC` (already used for `LayerNorm` there) is the likely operator, but its
-      `NormalizeVariance` flag needs checking against real `DirectML.h`/docs on Windows before
-      trusting it — follow-up for that platform.
+      and tested on real GPU hardware (`CpuOps.RmsNorm`/`MpsOps.RmsNorm`). DirectML
+      composes it from basic operators (`REDUCE`, `CONSTANT_POW`, `MULTIPLY`), because
+      `DML_MEAN_VARIANCE_NORMALIZATION1` always subtracts the mean (`DirectMlOps.RmsNorm`).
 - [x] `GraphBuilder::rotaryEmbedding(x, cos, sin)` — **no new IR op**. Standard "rotate-half" RoPE
       decomposes entirely into existing `slice`/`concat`/`mul`/`add`, so this is pure composition
       (same pattern as `quantizedMatmul`) — works on CPU/MPSGraph/DirectML automatically, verified
