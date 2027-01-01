@@ -1,7 +1,5 @@
 # iOS — mirrors macos.cmake. MPSGraph backend (TODO.md Phase 3a).
-enable_language(OBJCXX)
-set(CMAKE_OBJCXX_STANDARD 20)
-set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+# OBJCXX is not enabled on purpose, see macos.cmake.
 
 add_library(${PROJECT_NAME} STATIC
     ${CAMPELLO_NN_CORE_SOURCES}

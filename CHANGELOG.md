@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GpuGeneric`: constants are packed into shared buffers, long graphs and large quantized matmuls are
   split into several command buffers (macOS stops one that runs too long), and on Metal the GGML
   quantized and GQA matmuls reduce each output element over a whole threadgroup.
+- `campello_gpu` 1.2.0 (was 0.18.0), and `campello_image` 0.14.0 (was 0.5.0) in the model tests
+  and the benchmark.
+- macOS/iOS: OBJCXX isn't enabled any more; `mps_backend.mm` compiles as CXX, and clang picks
+  Objective-C++ from the extension. `campello_gpu` has `.mm` files now, and enabling the language
+  after fetching it broke CMake's generate step.
 
 ### Fixed
 - Q6_K weights were decoded in the wrong order on the GPU backends.

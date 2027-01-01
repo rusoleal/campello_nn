@@ -188,7 +188,7 @@ if(BUILD_MODEL_TESTS)
     FetchContent_Declare(
         campello_image
         GIT_REPOSITORY https://github.com/rusoleal/campello_image.git
-        GIT_TAG v0.5.0
+        GIT_TAG v0.14.0
     )
     FetchContent_MakeAvailable(campello_image)
 

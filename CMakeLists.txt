@@ -139,7 +139,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     FetchContent_Declare(
         campello_gpu
         GIT_REPOSITORY https://github.com/rusoleal/campello_gpu.git
-        GIT_TAG v0.19.0
+        GIT_TAG v1.2.0
     )
     FetchContent_MakeAvailable(campello_gpu)
     set(BUILD_TESTS ${_campello_nn_saved_build_tests2} CACHE BOOL "" FORCE)
