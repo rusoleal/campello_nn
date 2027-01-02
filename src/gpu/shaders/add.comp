@@ -1,7 +1,7 @@
 // Vulkan (GLSL). Exact-shape add only (no broadcast) — see gpu_backend.cpp's
 // evalAdd for why broadcast throws rather than guessing in this round. Same
 // one-workgroup-per-element model as relu.comp; see that file's comment.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer ABuf { T data[]; } aBuf;
 layout(std430, binding = 1) readonly buffer BBuf { T data[]; } bBuf;
@@ -10,7 +10,7 @@ layout(binding = 3) uniform Params { uint count; uint pad0; uint pad1; uint pad2
 
 void main()
 {
-    uint base = gl_WorkGroupID.x * 4u;
+    uint base = gl_GlobalInvocationID.x * 4u;
     if (base >= params.count)
         return;
 

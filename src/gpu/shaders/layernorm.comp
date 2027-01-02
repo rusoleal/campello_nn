@@ -1,9 +1,9 @@
-// Vulkan (GLSL). One workgroup per output *row* (dispatchX = outerTotal). Each
-// workgroup loops over lastDim internally: first pass computes mean, second
+// Vulkan (GLSL). One invocation per output *row* (outerTotal of them). Each
+// invocation loops over lastDim internally: first pass computes mean, second
 // pass computes variance, third pass writes the normalized row. The row loops
 // are vectorized with T4 loads and float accumulation; a scalar tail handles
 // the remainder. Formula matches src/cpu/ops.cpp's evalLayerNorm exactly.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer XBuf { T data[]; } xBuf;
 layout(std430, binding = 1) readonly buffer ScaleBuf { T data[]; } scaleBuf;
@@ -23,7 +23,9 @@ T4 toT4(vec4 v)
 
 void main()
 {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= uint(outputBuf.data.length()) / params.lastDim)
+        return;
     uint base = row * params.lastDim;
     uint lastDim = params.lastDim;
 

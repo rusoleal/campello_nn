@@ -1,4 +1,4 @@
-// Vulkan (GLSL). One workgroup per output element. Same outer/axisSize/
+// Vulkan (GLSL). One invocation per output element. Same outer/axisSize/
 // innerSize decomposition as the CPU backend's evalGather (src/cpu/ops.cpp):
 // `outerSize` = product of `data`'s dims before the gather axis, `axisSize`
 // = `data`'s size along that axis, `innerSize` = product of dims after it,
@@ -7,7 +7,7 @@
 // campello_nn DataType — bit-identical for the non-negative indices this op
 // (and the CPU backend, which never range-checks for negative values either)
 // actually supports.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer DataBuf { T data[]; } dataBuf;
 layout(std430, binding = 1) readonly buffer IndicesBuf { uint data[]; } indicesBuf;
@@ -16,7 +16,7 @@ layout(binding = 3) uniform Params { uint outerSize; uint axisSize; uint innerSi
 
 void main()
 {
-    uint idx = gl_WorkGroupID.x;
+    uint idx = gl_GlobalInvocationID.x;
     uint count = params.outerSize * params.numIndices * params.innerSize;
     if (idx >= count)
         return;

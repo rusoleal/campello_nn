@@ -3,7 +3,7 @@
 // per output element. The output multi-index is unraveled using the output
 // shape; each operand contributes either its own coordinate or repeats via a
 // size-1 (broadcast) dimension, encoded by a zero stride.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer ABuf { T data[]; } aBuf;
 layout(std430, binding = 1) readonly buffer BBuf { T data[]; } bBuf;
@@ -21,7 +21,7 @@ layout(binding = 3) uniform Params
 
 void main()
 {
-    uint idx = gl_WorkGroupID.x;
+    uint idx = gl_GlobalInvocationID.x;
     if (idx >= params.count)
         return;
 

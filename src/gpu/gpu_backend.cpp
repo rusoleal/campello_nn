@@ -257,8 +257,9 @@ namespace
     struct ParamsMatMul
     {
         uint32_t m, k, n, batchCount;
-        uint32_t tileWidth;
-        uint32_t pad0, pad1, pad2;
+        uint32_t tileWidth;            // Metal only
+        uint32_t firstRow, firstBatch; // Vulkan only, see MatmulPart
+        uint32_t pad0;
     };
     // GgmlQuantizedMatmul: one threadgroup per output element (dispatchX =
     // outFeatures, not ceil(outFeatures/width) — see
@@ -342,7 +343,8 @@ namespace
     {
         uint32_t m, k, n, cElems;
         float alpha, beta;
-        uint32_t pad0, pad1;
+        uint32_t firstRow; // Vulkan only, see MatmulPart
+        uint32_t pad0;
     };
     // Softmax's row-per-workgroup dispatch with an arbitrary (not
     // necessarily last) reduction axis — same flat-named-field/kMaxRank
@@ -805,6 +807,93 @@ namespace
     // dispatch-time input values). Bind groups are cached per-CompiledGraph in
     // `CompiledGraph::bindGroupCache`: campello_gpu's BindGroup is immutable once
     // created, so a different binding configuration gets a different cache key.
+#if !defined(__APPLE__)
+    // How the Vulkan shaders divide their work: WORKGROUP_SIZE in dtype_common.glsl.inc,
+    // and the 8 x 8 blocks of 4 x 4 outputs in matmul_block.glsl.inc.
+    constexpr uint64_t kWorkgroupSize = 64;
+    constexpr uint64_t kMatmulWorkgroupSide = 32;
+
+    // Android's drivers stop work that keeps the GPU for about two seconds, and the device
+    // is lost with it. So no command buffer has more multiply-adds than this, unless a single
+    // dispatch that can't be divided does: some tenths of a second on a slow GPU.
+    constexpr uint64_t kMaxWorkPerCommandBuffer = 1'000'000'000;
+
+    constexpr uint64_t divideUp(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
+
+    // Part of a matmul or gemm that is too large for one command buffer.
+    struct MatmulPart
+    {
+        std::shared_ptr<cgpu::Buffer> paramsBuffer;
+        uint64_t dispatchX, dispatchY, dispatchZ;
+        uint64_t work;
+    };
+
+    // Calls `add(firstRow, rows, firstBatch, batches)` for each part: whole batches if they
+    // fit, or else some rows of one.
+    template <typename Add>
+    void divideMatmul(uint64_t m, uint64_t k, uint64_t n, uint64_t batchCount, Add &&add)
+    {
+        const uint64_t perRow = std::max<uint64_t>(1, k * n);
+        const uint64_t batches = std::max<uint64_t>(1, kMaxWorkPerCommandBuffer / (perRow * std::max<uint64_t>(1, m)));
+        const uint64_t side = kMatmulWorkgroupSide;
+        const uint64_t rows = perRow * m <= kMaxWorkPerCommandBuffer
+                                  ? m
+                                  : std::max<uint64_t>(1, kMaxWorkPerCommandBuffer / perRow / side) * side;
+        for (uint64_t batch = 0; batch < batchCount; batch += batches)
+            for (uint64_t row = 0; row < m; row += rows)
+                add(row, std::min(rows, m - row), batch, std::min(batches, batchCount - batch));
+    }
+
+    // Whether the op's shader takes `dispatchX` as a number of invocations along one axis.
+    bool hasOneAxis(OpKind kind)
+    {
+        switch (kind)
+        {
+        case OpKind::Add:
+        case OpKind::Mul:
+        case OpKind::Relu:
+        case OpKind::Sigmoid:
+        case OpKind::Gelu:
+        case OpKind::Softmax:
+        case OpKind::LayerNorm:
+        case OpKind::RmsNorm:
+        case OpKind::BatchNorm:
+        case OpKind::InstanceNorm:
+        case OpKind::Transpose:
+        case OpKind::Slice:
+        case OpKind::Gather:
+        case OpKind::QuantizeLinear:
+        case OpKind::DequantizeLinear:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // About how many of the multiply-adds of a matmul take as long as this op.
+    uint64_t workOf(const GraphIR &ir, const Node &node)
+    {
+        const uint64_t outputs = (uint64_t)numElements(node.shape);
+        switch (node.kind)
+        {
+        case OpKind::Input:
+        case OpKind::Constant:
+        case OpKind::Reshape:
+            return 0;
+        case OpKind::Conv2d:
+        {
+            // Their shaders compute one output at a time, which is several times slower.
+            const auto &weights = ir.nodes[node.inputs[1]].shape;
+            return 8 * outputs * (uint64_t)(numElements(weights) / std::max<int64_t>(1, weights[0]));
+        }
+        case OpKind::GqaMatMul:
+            return 4 * outputs * (uint64_t)ir.nodes[node.inputs[0]].shape.back();
+        default:
+            return 16 * outputs;
+        }
+    }
+#endif
+
     struct CompiledNode
     {
         OpKind kind;
@@ -852,6 +941,10 @@ namespace
         uint64_t im2colDispatchX = 1, im2colDispatchY = 1;
         uint64_t convGemmDispatchX = 1, convGemmDispatchY = 1;
         std::vector<ConcatPiece> concatPieces; // only populated for OpKind::Concat
+#if !defined(__APPLE__)
+        std::vector<MatmulPart> matmulParts; // only populated for OpKind::MatMul and Gemm
+        uint64_t work = 0;                   // about as many multiply-adds, for the other ops
+#endif
 
         // In-place fusion: output aliases an earlier node's buffer instead of
         // allocating a fresh one. Used for elementwise ops (Add/Relu) that
@@ -1620,7 +1713,7 @@ void *GpuBackend::compileGraph(GraphIR ir)
                     throw std::runtime_error(
                         "campello_nn: GpuBackend: matmul() batch dimensions must match");
 
-            auto &res = impl->resourcesFor(OpKind::MatMul, node.dataType);
+            impl->resourcesFor(OpKind::MatMul, node.dataType);
             uint64_t m = (uint64_t)aShape[rank - 2];
             uint64_t k = (uint64_t)aShape[rank - 1];
             uint64_t outN = (uint64_t)bShape[rank - 1];
@@ -1632,7 +1725,8 @@ void *GpuBackend::compileGraph(GraphIR ir)
             cn.output = impl->device->createBuffer(outElems * elementByteSize(node.dataType), tensorBufferUsage());
             if (!cn.output)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (matmul output) failed");
-            uint32_t tileWidth = res.pipeline->getWorkgroupSize().x;
+#if defined(__APPLE__)
+            uint32_t tileWidth = impl->resourcesFor(OpKind::MatMul, node.dataType).pipeline->getWorkgroupSize().x;
             if (tileWidth < 1)
                 tileWidth = 1;
             // Cap at a reasonable maximum to keep params compact and avoid
@@ -1647,6 +1741,17 @@ void *GpuBackend::compileGraph(GraphIR ir)
             cn.dispatchX = (outN + tileWidth - 1) / tileWidth;
             cn.dispatchY = m;
             cn.dispatchZ = batchCount;
+#else
+            divideMatmul(m, k, outN, batchCount, [&](uint64_t row, uint64_t rows, uint64_t batch, uint64_t batches) {
+                ParamsMatMul p{(uint32_t)m, (uint32_t)k, (uint32_t)outN, (uint32_t)(batch + batches), 0,
+                               (uint32_t)row, (uint32_t)batch, 0};
+                auto params = impl->device->createBuffer(sizeof(p), cgpu::BufferUsage::uniform, &p);
+                if (!params)
+                    throw std::runtime_error("campello_nn: GpuBackend: createBuffer (matmul params) failed");
+                cn.matmulParts.push_back({params, divideUp(outN, kMatmulWorkgroupSide), divideUp(rows, kMatmulWorkgroupSide),
+                                          batches, rows * k * outN * batches});
+            });
+#endif
             continue;
         }
 
@@ -1700,12 +1805,7 @@ void *GpuBackend::compileGraph(GraphIR ir)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (gqaMatMul params) failed");
             cn.dispatchX = outN;
 #else
-            uint32_t tileWidth = res.pipeline->getWorkgroupSize().x;
-            if (tileWidth < 1)
-                tileWidth = 1;
-            constexpr uint32_t kMaxTileWidth = 64;
-            if (tileWidth > kMaxTileWidth)
-                tileWidth = kMaxTileWidth;
+            const uint32_t tileWidth = (uint32_t)kWorkgroupSize;
             ParamsGqaMatMul p{(uint32_t)m, (uint32_t)k, (uint32_t)outN, (uint32_t)batchA,
                               (uint32_t)groupSize, transposeB ? 1u : 0u, tileWidth, 0};
             cn.paramsBuffer = impl->device->createBuffer(sizeof(p), cgpu::BufferUsage::uniform, &p);
@@ -1911,6 +2011,9 @@ void *GpuBackend::compileGraph(GraphIR ir)
                 auto paramsBuf = impl->device->createBuffer(sizeof(p), cgpu::BufferUsage::uniform, &p);
                 if (!paramsBuf)
                     throw std::runtime_error("campello_nn: GpuBackend: createBuffer (concat piece params) failed");
+#if !defined(__APPLE__)
+                pieceCount = divideUp(pieceCount, kWorkgroupSize);
+#endif
                 cn.concatPieces.push_back({inputIdx, paramsBuf, pieceCount});
                 axisOffset += axisSizeIn;
             }
@@ -1961,12 +2064,24 @@ void *GpuBackend::compileGraph(GraphIR ir)
             cn.output = impl->device->createBuffer(m * outN * elementByteSize(node.dataType), tensorBufferUsage());
             if (!cn.output)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (gemm output) failed");
+#if defined(__APPLE__)
             ParamsGemm p{(uint32_t)m, (uint32_t)k, (uint32_t)outN, (uint32_t)cElems, node.floatAttr0, node.floatAttr1, 0, 0};
             cn.paramsBuffer = impl->device->createBuffer(sizeof(p), cgpu::BufferUsage::uniform, &p);
             if (!cn.paramsBuffer)
                 throw std::runtime_error("campello_nn: GpuBackend: createBuffer (gemm params) failed");
             cn.dispatchX = outN;
             cn.dispatchY = m;
+#else
+            divideMatmul(m, k, outN, 1, [&](uint64_t row, uint64_t rows, uint64_t, uint64_t) {
+                ParamsGemm p{(uint32_t)m, (uint32_t)k, (uint32_t)outN, (uint32_t)cElems,
+                             node.floatAttr0, node.floatAttr1, (uint32_t)row, 0};
+                auto params = impl->device->createBuffer(sizeof(p), cgpu::BufferUsage::uniform, &p);
+                if (!params)
+                    throw std::runtime_error("campello_nn: GpuBackend: createBuffer (gemm params) failed");
+                cn.matmulParts.push_back({params, divideUp(outN, kMatmulWorkgroupSide), divideUp(rows, kMatmulWorkgroupSide),
+                                          1, rows * k * outN});
+            });
+#endif
             continue;
         }
 
@@ -2374,6 +2489,17 @@ void *GpuBackend::compileGraph(GraphIR ir)
         }
     }
 
+#if !defined(__APPLE__)
+    for (size_t i = 0; i < n; i++)
+    {
+        CompiledNode &cn = compiled->nodes[i];
+        if (hasOneAxis(cn.kind))
+            cn.dispatchX = divideUp(cn.dispatchX, kWorkgroupSize);
+        if (cn.matmulParts.empty())
+            cn.work = workOf(ir, ir.nodes[i]);
+    }
+#endif
+
     // Move, not copy: `ir`'s Constant nodes already had their bytes cleared
     // above right after each one's GPU upload, so this transfers whatever's
     // left (shapes/kinds/attrs — cheap) without duplicating any weight data.
@@ -2424,7 +2550,8 @@ void *GpuBackend::dispatch(
         auto it = g->bindGroupCache.find(key);
         if (it != g->bindGroupCache.end())
             return it->second;
-        auto bg = impl->device->createBindGroup(desc);
+        // Persistent: the others are recycled some command buffers later.
+        auto bg = impl->device->createBindGroup(desc, true);
         if (!bg)
             throw std::runtime_error("campello_nn: GpuBackend: createBindGroup failed (cached)");
         g->bindGroupCache.emplace(std::move(key), bg);
@@ -2447,6 +2574,9 @@ void *GpuBackend::dispatch(
     // trigger point, so 300 nodes/chunk (~6-7 chunks) keeps each chunk's GPU
     // time to a small fraction of that margin.
     constexpr size_t kNodesPerCommandBufferChunk = 300;
+#if !defined(__APPLE__)
+    uint64_t workInCommandBuffer = 0;
+#endif
     auto flushChunk = [&]() {
         pass->end();
         auto cmdBuffer = encoder->finish();
@@ -2461,7 +2591,18 @@ void *GpuBackend::dispatch(
         }
         encoder = impl->device->createCommandEncoder();
         pass = encoder->beginComputePass();
+#if !defined(__APPLE__)
+        workInCommandBuffer = 0;
+#endif
     };
+#if !defined(__APPLE__)
+    // Before each dispatch. The pass may be a new one after this: set the pipeline again.
+    auto makeRoomFor = [&](uint64_t work) {
+        if (workInCommandBuffer > 0 && workInCommandBuffer + work > kMaxWorkPerCommandBuffer)
+            flushChunk();
+        workInCommandBuffer += work;
+    };
+#endif
 
     for (size_t i = 0; i < n; i++)
     {
@@ -2507,6 +2648,9 @@ void *GpuBackend::dispatch(
             resolvedSize[i] = resolvedSize[node.inputs[0]];
             continue;
         }
+#if !defined(__APPLE__)
+        makeRoomFor(cn.work);
+#endif
         if (node.kind == OpKind::Concat)
         {
             // Variable arity, so unlike every other op this is N separate
@@ -2758,6 +2902,26 @@ void *GpuBackend::dispatch(
             bgDesc.entries.push_back({binding++, cgpu::BufferBinding{buf, resolvedOffset[inputIdx], inputSize}});
         }
         bgDesc.entries.push_back({binding++, cgpu::BufferBinding{cn.output, 0, cn.output->getLength()}});
+
+#if !defined(__APPLE__)
+        if (!cn.matmulParts.empty())
+        {
+            for (const MatmulPart &part : cn.matmulParts)
+            {
+                cgpu::BindGroupDescriptor partDesc = bgDesc;
+                partDesc.entries.push_back(
+                    {binding, cgpu::BufferBinding{part.paramsBuffer, 0, part.paramsBuffer->getLength()}});
+                auto partBindGroup = getOrCreateBindGroup(partDesc);
+                makeRoomFor(part.work);
+                pass->setPipeline(res.pipeline);
+                pass->setBindGroup(0, partBindGroup, {}, 0, 0);
+                pass->dispatchWorkgroups(part.dispatchX, part.dispatchY, part.dispatchZ);
+            }
+            resolved[i] = cn.output;
+            continue;
+        }
+#endif
+
         bgDesc.entries.push_back({binding++, cgpu::BufferBinding{cn.paramsBuffer, 0, cn.paramsBuffer->getLength()}});
 
         auto bindGroup = getOrCreateBindGroup(bgDesc);

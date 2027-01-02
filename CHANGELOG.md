@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `GpuGeneric` on Vulkan: the shaders use the whole GPU. Each ran one invocation per workgroup, which leaves most
+  of it idle; now `matmul` and `gemm` compute blocks of 4 x 4 outputs, in workgroups of 64. Convolutions, pooling
+  and `resize` are as before.
+
+### Fixed
+- `GpuGeneric` on Android returned zeros, without an error, for models that kept the GPU for more than about two
+  seconds: the driver stops such work and the device is lost. Work is now submitted in parts that take a fraction
+  of that, and a large `matmul` or `gemm` is divided between several.
+- `GpuGeneric` on Vulkan: a graph that is dispatched more than once, or has more than 300 operations, could read
+  and write the wrong buffers. It kept bind groups that `campello_gpu` recycles; they are persistent now.
+
 ## [0.7.0] - 2027-01-01
 
 ### Changed

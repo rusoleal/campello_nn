@@ -15,4 +15,8 @@
 // Helper to convert a float accumulator back to T for storage.
 #define TO_T(v) T(v)
 
+// Invocations per workgroup of the ops that are dispatched along one axis. With 1, the GPU
+// would use a whole group of its threads for each. gpu_backend.cpp has the same number.
+#define WORKGROUP_SIZE 64
+
 #endif // GPU_DTYPE_COMMON_GLSL

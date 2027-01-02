@@ -1355,3 +1355,79 @@ TEST(GpuGenericOps, SharedKeyMismatchedSizeThrows)
     auto wb = builderB.constant({cnn::DataType::Float32, {8}, false, false}, wv8, sizeof(wv8), "mismatched_key");
     EXPECT_THROW(builderB.build({{"out", builderB.add(xb, wb)}}), std::runtime_error);
 }
+
+// A graph keeps its bind groups, so the GPU must too, whatever else is dispatched in between.
+TEST(GpuGenericOps, GraphDispatchedAgainAfterOthers)
+{
+    auto context = makeGpuGenericContext();
+    struct Case
+    {
+        std::shared_ptr<cnn::Graph> graph;
+        std::shared_ptr<cnn::Tensor> in, out;
+        float add;
+    };
+    std::vector<Case> cases;
+    float start = 0; // another input each time, or an old result would look right
+    auto check = [&](const Case &c)
+    {
+        start += 1;
+        float xv[4] = {start, start + 1, start + 2, start + 3};
+        c.in->write(xv, sizeof(xv));
+        context->dispatch(*c.graph, {{"x", c.in}}, {{"out", c.out}})->wait();
+        float result[4];
+        c.out->read(result, sizeof(result));
+        for (int i = 0; i < 4; i++)
+            ASSERT_EQ(result[i], start + i + c.add) << "graph that adds " << c.add << ", of " << cases.size();
+    };
+    for (int n = 0; n < 12; n++)
+    {
+        cnn::GraphBuilder builder(context);
+        auto x = builder.input("x", {cnn::DataType::Float32, {4}});
+        float add = 1000.f * (n + 1);
+        float wv[4] = {add, add, add, add};
+        auto w = builder.constant({cnn::DataType::Float32, {4}, false, false}, wv, sizeof(wv));
+        Case c{builder.build({{"out", builder.add(x, w)}}),
+               context->createTensor({cnn::DataType::Float32, {4}, false, true}),
+               context->createTensor({cnn::DataType::Float32, {4}, true, false}), add};
+        cases.push_back(c);
+        for (const Case &each : cases)
+            check(each);
+    }
+}
+
+// More multiply-adds than fit in one command buffer, which Vulkan divides: rows of one
+// matrix, or several of a batch.
+TEST(GpuGenericOps, MatMulLargerThanACommandBuffer)
+{
+    auto context = makeGpuGenericContext();
+    const int64_t k = 1000, n = 1003;
+    for (const auto &[batch, m] : {std::pair<int64_t, int64_t>{1, 1030}, {9, 130}})
+    {
+        cnn::GraphBuilder builder(context);
+        auto a = builder.input("a", {cnn::DataType::Float32, {batch, m, k}});
+        auto b = builder.input("b", {cnn::DataType::Float32, {batch, k, n}});
+        auto graph = builder.build({{"out", builder.matmul(a, b)}});
+
+        // Each row of a picks one of b.
+        std::vector<float> av(batch * m * k), bv(batch * k * n), result(batch * m * n);
+        auto picked = [&](int64_t at, int64_t row) { return (row * 7 + at) % k; };
+        for (int64_t at = 0; at < batch; at++)
+            for (int64_t row = 0; row < m; row++)
+                av[(at * m + row) * k + picked(at, row)] = 1.f;
+        for (size_t i = 0; i < bv.size(); i++)
+            bv[i] = (float)(i % 1000003);
+
+        auto ta = context->createTensor({cnn::DataType::Float32, {batch, m, k}, false, true});
+        auto tb = context->createTensor({cnn::DataType::Float32, {batch, k, n}, false, true});
+        auto tout = context->createTensor({cnn::DataType::Float32, {batch, m, n}, true, false});
+        ta->write(av.data(), av.size() * sizeof(float));
+        tb->write(bv.data(), bv.size() * sizeof(float));
+        context->dispatch(*graph, {{"a", ta}, {"b", tb}}, {{"out", tout}})->wait();
+        tout->read(result.data(), result.size() * sizeof(float));
+        for (int64_t at = 0; at < batch; at++)
+            for (int64_t row = 0; row < m; row++)
+                for (int64_t col = 0; col < n; col++)
+                    ASSERT_EQ(result[(at * m + row) * n + col], bv[(at * k + picked(at, row)) * n + col])
+                        << "batch " << at << " row " << row << " column " << col;
+    }
+}

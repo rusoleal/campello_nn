@@ -1,4 +1,4 @@
-// Vulkan (GLSL). One workgroup per output element, same model as relu.comp.
+// Vulkan (GLSL). One invocation per output element, same model as relu.comp.
 // Generic arbitrary-rank permute, capped at MAX_RANK=8 (gpu_backend.cpp
 // throws rather than guessing past that — matches this codebase's "throw on
 // unsupported variant" precedent). `divisor[d]` is the *output* shape's
@@ -15,7 +15,7 @@
 // backend to stay correct. Flat scalar fields pack identically (tightly,
 // 4 bytes each) in all three, same precedent as ParamsNorm/ParamsElementwise
 // in gpu_backend.cpp, just with more of them.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer InBuf { T data[]; } inputBuf;
 layout(std430, binding = 1) buffer OutBuf { T data[]; } outputBuf;
@@ -29,7 +29,7 @@ layout(binding = 2) uniform Params
 
 void main()
 {
-    uint outIdx = gl_WorkGroupID.x;
+    uint outIdx = gl_GlobalInvocationID.x;
     if (outIdx >= params.count)
         return;
 

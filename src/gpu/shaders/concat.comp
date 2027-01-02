@@ -1,4 +1,4 @@
-// Vulkan (GLSL). One workgroup per *input* element (not per output element —
+// Vulkan (GLSL). One invocation per *input* element (not per output element —
 // gpu_backend.cpp dispatches this kernel once per concat input, each
 // dispatch copying that one input's whole contents into its axis-offset
 // slice of the shared output buffer; see that file's CompiledNode::
@@ -12,7 +12,7 @@
 // (larger) size along that axis, needed to compute the right stride into
 // the output; `axisOffset` is how far along the axis this particular input
 // starts writing.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer InBuf { T data[]; } inputBuf;
 layout(std430, binding = 1) buffer OutBuf { T data[]; } outputBuf;
@@ -28,7 +28,7 @@ layout(binding = 2) uniform Params
 
 void main()
 {
-    uint idx = gl_WorkGroupID.x;
+    uint idx = gl_GlobalInvocationID.x;
     if (idx >= params.count)
         return;
     uint inner = idx % params.innerSize;
