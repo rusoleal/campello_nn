@@ -9,10 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2027-01-02
+
 ### Changed
 - `GpuGeneric` on Vulkan: the shaders use the whole GPU. Each ran one invocation per workgroup, which leaves most
   of it idle; now `matmul` and `gemm` compute blocks of 4 x 4 outputs, in workgroups of 64. Convolutions, pooling
-  and `resize` are as before.
+  and `resize` are as before. On a Galaxy Tab S7 FE, a LeWorldModel rollout takes 2.0 s, against 3.1 s on its CPU.
+- campello_gpu 1.2.1, which reports work that the driver stopped.
 
 ### Fixed
 - `GpuGeneric` on Android returned zeros, without an error, for models that kept the GPU for more than about two
