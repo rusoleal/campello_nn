@@ -1,9 +1,9 @@
-// Vulkan (GLSL). One workgroup per output *row* (dispatchX = outerTotal). The
+// Vulkan (GLSL). One invocation per output *row* (outerTotal of them). The
 // axis elements are strided by `axisStride`, so the vectorized loops gather
 // four scalar loads per iteration. Max/sum accumulation remains float; a
 // scalar tail handles the remainder. See softmax.comp's original comment for
 // the per-dim decode details.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer InBuf { T data[]; } inputBuf;
 layout(std430, binding = 1) buffer OutBuf { T data[]; } outputBuf;
@@ -26,7 +26,7 @@ T4 toT4(vec4 v)
 
 void main()
 {
-    uint outerIdx = gl_WorkGroupID.x;
+    uint outerIdx = gl_GlobalInvocationID.x;
     if (outerIdx >= params.outerTotal)
         return;
 

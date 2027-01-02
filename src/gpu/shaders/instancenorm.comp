@@ -1,12 +1,12 @@
-// Vulkan (GLSL). One workgroup per (n,c) plane (dispatchX = N*C), same
-// row-per-workgroup two-pass model as layernorm.comp/rmsnorm.comp, but the
+// Vulkan (GLSL). One invocation per (n,c) plane (N*C of them), same
+// row-per-invocation two-pass model as layernorm.comp/rmsnorm.comp, but the
 // "row" here is one spatial plane (H*W elements) and the per-row affine
 // scale/bias are indexed by *channel* (`c = row % C`), not by within-row
 // position — unlike layerNorm, where scale/bias have one entry per
 // within-row element. Mean/variance are computed from `x` itself (unlike
 // batchNorm's given running stats) — matches the CPU backend's
 // evalInstanceNormImpl (src/cpu/simd_kernels.hpp) exactly.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer XBuf { T data[]; } xBuf;
 layout(std430, binding = 1) readonly buffer ScaleBuf { T data[]; } scaleBuf;
@@ -16,7 +16,9 @@ layout(binding = 4) uniform Params { uint spatial; uint C; float eps; uint pad0;
 
 void main()
 {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= uint(outputBuf.data.length()) / params.spatial)
+        return;
     uint c = row % params.C;
     uint base = row * params.spatial;
 

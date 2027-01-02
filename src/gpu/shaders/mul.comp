@@ -1,7 +1,7 @@
 // Vulkan (GLSL). Exact-shape mul only (no broadcast) — same restriction as
 // add.comp. Each workgroup processes a contiguous 4-element block; see
 // relu.comp's comment for the rationale.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer ABuf { T data[]; } aBuf;
 layout(std430, binding = 1) readonly buffer BBuf { T data[]; } bBuf;
@@ -10,7 +10,7 @@ layout(binding = 3) uniform Params { uint count; uint pad0; uint pad1; uint pad2
 
 void main()
 {
-    uint base = gl_WorkGroupID.x * 4u;
+    uint base = gl_GlobalInvocationID.x * 4u;
     if (base >= params.count)
         return;
 

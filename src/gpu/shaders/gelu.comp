@@ -9,7 +9,7 @@
 // erff()/xsimd's erf() (the CPU backend's two approximations, which also
 // disagree with each other) — same kind of small, already-accepted
 // cross-backend numerical difference noted in TODO.md's SIMD round.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer InBuf { T data[]; } inputBuf;
 layout(std430, binding = 1) buffer OutBuf { T data[]; } outputBuf;
@@ -43,7 +43,7 @@ T4 geluT4(T4 v)
 
 void main()
 {
-    uint base = gl_WorkGroupID.x * 4u;
+    uint base = gl_GlobalInvocationID.x * 4u;
     if (base >= params.count)
         return;
 

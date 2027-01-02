@@ -8,7 +8,7 @@
 // scale/bias. Matches the CPU backend's evalBatchNormImpl
 // (src/cpu/simd_kernels.hpp) formula exactly:
 // `out = (x - mean) * rsqrt(variance + eps) * scale + bias`.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer XBuf { T data[]; } xBuf;
 layout(std430, binding = 1) readonly buffer MeanBuf { T data[]; } meanBuf;
@@ -20,7 +20,7 @@ layout(binding = 6) uniform Params { uint count; uint C; uint spatial; float eps
 
 void main()
 {
-    uint idx = gl_WorkGroupID.x;
+    uint idx = gl_GlobalInvocationID.x;
     if (idx >= params.count)
         return;
     uint c = (idx / params.spatial) % params.C;

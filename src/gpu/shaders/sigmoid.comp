@@ -1,5 +1,5 @@
 // Vulkan (GLSL). Same one-workgroup-per-element model; see relu.comp's comment.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer InBuf { T data[]; } inputBuf;
 layout(std430, binding = 1) buffer OutBuf { T data[]; } outputBuf;
@@ -7,7 +7,7 @@ layout(binding = 2) uniform Params { uint count; uint pad0; uint pad1; uint pad2
 
 void main()
 {
-    uint base = gl_WorkGroupID.x * 4u;
+    uint base = gl_GlobalInvocationID.x * 4u;
     if (base >= params.count)
         return;
 

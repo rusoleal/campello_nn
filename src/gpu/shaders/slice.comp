@@ -8,7 +8,7 @@
 // offset of element [0,0,...] of the slice, i.e. `sum(starts[d] *
 // inStrides[d])`, precomputed on the CPU side) to get the real source
 // offset.
-layout(local_size_x = 1) in;
+layout(local_size_x = WORKGROUP_SIZE) in;
 
 layout(std430, binding = 0) readonly buffer InBuf { T data[]; } inputBuf;
 layout(std430, binding = 1) buffer OutBuf { T data[]; } outputBuf;
@@ -24,7 +24,7 @@ layout(binding = 2) uniform Params
 
 void main()
 {
-    uint outIdx = gl_WorkGroupID.x;
+    uint outIdx = gl_GlobalInvocationID.x;
     if (outIdx >= params.count)
         return;
 
